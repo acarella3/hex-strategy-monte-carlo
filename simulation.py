@@ -29,8 +29,17 @@ def hex_distance(c1: Tuple[int, int], c2: Tuple[int, int]) -> int:
     q2, r2 = c2
     return max(abs(q1 - q2), abs(r1 - r2), abs((-q1 - r1) - (-q2 - r2)))
 
-NIGHT_DECK = ['N_AVAMPOSTO', 'N_RIFUGIO', 'N_PALUDI', 'N_BLINDATO']
-DAY_DECK = ['D_CUORE', 'D_RISERVA', 'D_ECOSISTEMA', 'D_EGEMONIA']
+NIGHT_DECK = [
+    'N_CLUST_2P_1M', 'N_CLUST_2F_1P', 'N_CLUST_2M_1F', 'N_CLUST_1F_1P_1M',
+    'N_COL_4_PALUDI', 'N_COL_4_MONTAGNE', 'N_COL_4_FORESTE', 'N_COL_ALBERO',
+    'N_POS_AVAMPOSTO', 'N_POS_FRONTIERA', 'N_DIF_BLINDATO', 'N_POP_BRANCO'
+]
+
+DAY_DECK = [
+    'D_CUORE', 'D_RISERVA_TIPO', 'D_RISERVA_CLUST',
+    'D_ECOSISTEMA', 'D_EGEMONIA', 'D_POPOLAZIONE'
+]
+
 
 # --- 2. STRUTTURE DATI DEL GIOCO (Co-occupazione + Obiettivi + Gruppi) ---
 @dataclass
@@ -102,15 +111,18 @@ class GorillaGameSim:
         self.num_players = num_players
         self.phase = 'NIGHT'
         self.turn = 0
+        self.night_deck = NIGHT_DECK.copy()
+        random.shuffle(self.night_deck)
+        self.day_deck = DAY_DECK.copy()
+        random.shuffle(self.day_deck)
 
         corners = [(5, 0), (0, 5), (-5, 5), (-5, 0), (0, -5), (5, -5)]
         corner_set = set(corners)
 
-        # Esatta distribuzione degli 85 esagoni interni/bordo + 6 partenze = 91
         non_start_terrains = (
-            ['foresta'] * 25 +   # 23 base + 2 speciali (bonus/malus)
-            ['montagna'] * 25 +  # 23 base + 2 speciali
-            ['palude'] * 25 +    # 23 base + 2 speciali
+            ['foresta'] * 25 +
+            ['montagna'] * 25 +
+            ['palude'] * 25 +
             ['gruppo'] * 6 +
             ['deserto'] * 4
         )
@@ -141,7 +153,7 @@ class GorillaGameSim:
             start = corners[i]
             self.board[start].revealed = True
             self.board[start].add_female(i, 2)
-            first_night = random.choice(NIGHT_DECK)
+            first_night = self.night_deck.pop()
             self.players.append(Player(
                 pid=i,
                 archetype=archetypes[i],
@@ -181,12 +193,10 @@ class GorillaGameSim:
         if tile.terrain != 'gruppo' or tile.group_pid is None:
             return
         if tile.group_pid == player.pid:
-            # Scoperto il proprio territorio gruppo -> pesca un secondo obiettivo Notte!
-            available_nights = [o for o in NIGHT_DECK if o not in player.night_objectives]
-            if available_nights:
-                player.night_objectives.append(random.choice(available_nights))
+            # Pesca dal mazzo condiviso senza reinserimento: zero duplicati possibili!
+            if self.night_deck:
+                player.night_objectives.append(self.night_deck.pop())
         elif tile.group_pid < self.num_players:
-            # Scoperto territorio gruppo di un altro giocatore -> diventa obiettivo (+5 pt) per lui
             self.players[tile.group_pid].group_targets.add(tile.coord)
 
     def reveal_tile(self, player: Player, tile: Tile):
@@ -211,7 +221,6 @@ class GorillaGameSim:
             self._trigger_group_tile(player, tile)
 
     def _get_target_coords_for_objectives(self, p: Player) -> Set[Tuple[int, int]]:
-        """Restituisce le coordinate chiave verso cui il giocatore dovrebbe muoversi."""
         targets = set(p.group_targets - p.completed_groups)
         active_objs = [o for o in p.night_objectives if o not in p.completed_night]
         if self.phase == 'DAY' and p.day_objective and not p.day_done:
@@ -221,12 +230,14 @@ class GorillaGameSim:
             if obj == 'D_CUORE':
                 targets.add((0, 0))
                 targets.update(get_neighbors((0, 0), self.valid_coords))
-            elif obj == 'N_AVAMPOSTO':
+            elif obj == 'N_POS_AVAMPOSTO':
                 targets.update(c for c in self.valid_coords if hex_distance(c, (0, 0)) <= 3)
-            elif obj in ('N_PALUDI', 'D_ECOSISTEMA'):
+            elif 'PALUDI' in obj or '2P' in obj or obj == 'D_ECOSISTEMA':
                 targets.update(c for c, t in self.board.items() if t.revealed and t.terrain == 'palude' and t.get_females(p.pid) == 0)
-            elif obj in ('N_RIFUGIO', 'D_RISERVA'):
-                targets.update(c for c, t in self.board.items() if t.revealed and t.terrain in ('foresta', 'montagna'))
+            elif 'MONTAGNE' in obj or '2M' in obj:
+                targets.update(c for c, t in self.board.items() if t.revealed and t.terrain == 'montagna' and t.get_females(p.pid) == 0)
+            elif 'FORESTE' in obj or '2F' in obj or 'ALBERO' in obj:
+                targets.update(c for c, t in self.board.items() if t.revealed and t.terrain == 'foresta' and t.get_females(p.pid) == 0)
         return targets
 
     def _move_alpha_smart(self, p: Player, food: int, prefer_enemies: bool = False) -> int:
@@ -476,70 +487,125 @@ class GorillaGameSim:
         # 7. Verifica Obiettivi Notte, Giorno e Territori Gruppo
         self.evaluate_player_objectives(p)
 
-    def _is_night_objective_met(self, p: Player, obj_name: str, owned_tiles: List[Tile]) -> bool:
-        if obj_name == 'N_AVAMPOSTO':
-            # Controlla almeno 3 esagoni nella corona a raggio <= 3 dal centro e rivela >= 6 territori
-            inner_controlled = sum(1 for t in owned_tiles if hex_distance(t.coord, (0, 0)) <= 3)
-            return inner_controlled >= 3 and p.tiles_revealed >= 6
+    def _get_owned_clusters(self, owned_tiles: List[Tile]) -> List[List[Tile]]:
+        """Trova tutte le componenti connesse (esagoni adiacenti) controllate dal giocatore."""
+        owned_map = {t.coord: t for t in owned_tiles}
+        visited = set()
+        clusters = []
+        for coord in owned_map:
+            if coord not in visited:
+                comp = []
+                q = deque([coord])
+                visited.add(coord)
+                while q:
+                    curr = q.popleft()
+                    comp.append(owned_map[curr])
+                    for n in get_neighbors(curr, self.valid_coords):
+                        if n in owned_map and n not in visited:
+                            visited.add(n)
+                            q.append(n)
+                clusters.append(comp)
+        return clusters
 
-        elif obj_name == 'N_RIFUGIO':
-            # Riempi 1 Foresta (con o senza Albero) + 1 terreno adiacente qualsiasi al massimo
-            for t in owned_tiles:
-                if t.terrain == 'foresta' and t.total_females() == t.max_capacity():
-                    for n in get_neighbors(t.coord, self.valid_coords):
-                        nt = self.board[n]
-                        if nt.get_females(p.pid) > 0 and nt.total_females() == nt.max_capacity():
-                            return True
+    def _is_night_objective_met(self, p: Player, obj_name: str, owned_tiles: List[Tile]) -> bool:
+        # 1. Famiglia Cluster Adiacenti (2+1 esagoni collegati)
+        if obj_name.startswith('N_CLUST_'):
+            for comp in self._get_owned_clusters(owned_tiles):
+                f_cnt = sum(1 for t in comp if t.terrain == 'foresta')
+                p_cnt = sum(1 for t in comp if t.terrain == 'palude')
+                m_cnt = sum(1 for t in comp if t.terrain == 'montagna')
+                if obj_name == 'N_CLUST_2P_1M' and p_cnt >= 2 and m_cnt >= 1:
+                    return True
+                elif obj_name == 'N_CLUST_2F_1P' and f_cnt >= 2 and p_cnt >= 1:
+                    return True
+                elif obj_name == 'N_CLUST_2M_1F' and m_cnt >= 2 and f_cnt >= 1:
+                    return True
+                elif obj_name == 'N_CLUST_1F_1P_1M' and f_cnt >= 1 and p_cnt >= 1 and m_cnt >= 1:
+                    return True
             return False
 
-        elif obj_name == 'N_PALUDI':
-            # Controlla almeno 4 Paludi
+        # 2. Famiglia Collezioni di Tipo
+        elif obj_name == 'N_COL_4_PALUDI':
             return sum(1 for t in owned_tiles if t.terrain == 'palude') >= 4
+        elif obj_name == 'N_COL_4_MONTAGNE':
+            return sum(1 for t in owned_tiles if t.terrain == 'montagna') >= 4
+        elif obj_name == 'N_COL_4_FORESTE':
+            return sum(1 for t in owned_tiles if t.terrain == 'foresta') >= 4
+        elif obj_name == 'N_COL_ALBERO':
+            has_tree = any(t.terrain == 'foresta' and t.has_tree for t in owned_tiles)
+            return has_tree and len(owned_tiles) >= 3
 
-        elif obj_name == 'N_BLINDATO':
-            # Controlla almeno 3 territori difesi complessivamente da >= 3 maschi Beta sui bordi
-            if len(owned_tiles) < 3:
-                return False
+        # 3. Famiglia Posizione, Difesa e Popolazione
+        elif obj_name == 'N_POS_AVAMPOSTO':
+            inner = sum(1 for t in owned_tiles if hex_distance(t.coord, (0, 0)) <= 3)
+            return inner >= 3 and p.tiles_revealed >= 6
+        elif obj_name == 'N_POS_FRONTIERA':
+            coords = [t.coord for t in owned_tiles]
+            return any(hex_distance(c1, c2) >= 5 for c1 in coords for c2 in coords)
+        elif obj_name == 'N_DIF_BLINDATO':
             total_betas = sum(cnt for owner, cnt in self.edge_betas.values() if owner == p.pid)
-            return total_betas >= 3
+            return len(owned_tiles) >= 3 and total_betas >= 3
+        elif obj_name == 'N_POP_BRANCO':
+            return len(owned_tiles) >= 4 and self.get_player_total_females(p.pid) >= 8
 
         return False
 
     def _is_day_objective_met(self, p: Player, obj_name: str, owned_tiles: List[Tile]) -> bool:
         if obj_name == 'D_CUORE':
-            # Controlla il centro (0,0) + almeno 1 esagono adiacente (oppure 3 esagoni nell'anello a raggio 1)
             center_ok = self.board[(0, 0)].get_females(p.pid) > 0
             ring1_cnt = sum(1 for n in get_neighbors((0, 0), self.valid_coords) if self.board[n].get_females(p.pid) > 0)
             return (center_ok and ring1_cnt >= 1) or (ring1_cnt >= 3)
 
-        elif obj_name == 'D_RISERVA':
-            # Controlla 3 territori pieni: 1 Montagna, 1 Palude e 1 Foresta (anche non contigui)
+        elif obj_name == 'D_RISERVA_TIPO':
             full_m = sum(1 for t in owned_tiles if t.terrain == 'montagna' and t.total_females() == t.max_capacity())
             full_p = sum(1 for t in owned_tiles if t.terrain == 'palude' and t.total_females() == t.max_capacity())
             full_f = sum(1 for t in owned_tiles if t.terrain == 'foresta' and t.total_females() == t.max_capacity())
             return full_m >= 1 and full_p >= 1 and full_f >= 1
 
+        elif obj_name == 'D_RISERVA_CLUST':
+            for comp in self._get_owned_clusters(owned_tiles):
+                full_in_comp = sum(1 for t in comp if t.total_females() == t.max_capacity())
+                if len(comp) >= 4 and full_in_comp >= 2:
+                    return True
+            return False
+
         elif obj_name == 'D_ECOSISTEMA':
-            # Controlla almeno 2 Foreste con Albero, 2 Montagne e 2 Paludi (6 territori totali, fattibile con 20 femmine)
             f_tree = sum(1 for t in owned_tiles if t.terrain == 'foresta' and t.has_tree)
             m_cnt = sum(1 for t in owned_tiles if t.terrain == 'montagna')
             p_cnt = sum(1 for t in owned_tiles if t.terrain == 'palude')
             return f_tree >= 2 and m_cnt >= 2 and p_cnt >= 2
 
         elif obj_name == 'D_EGEMONIA':
-            # Controlla almeno 12 territori totali
-            return len(owned_tiles) >= 12
+            return len(owned_tiles) >= 13
+
+        elif obj_name == 'D_POPOLAZIONE':
+            return len(owned_tiles) >= 8 and self.get_player_total_females(p.pid) >= 16
 
         return False
 
     def evaluate_player_objectives(self, p: Player):
         owned_tiles = self.get_player_tiles(p.pid)
 
-        # A. Verifica obiettivi Gruppo (piazzare almeno 1 femmina sul proprio esagono Gruppo scoperto da altri)
         for g_coord in p.group_targets:
             if g_coord not in p.completed_groups and self.board[g_coord].get_females(p.pid) >= 1:
                 p.completed_groups.add(g_coord)
                 p.points += 5
+
+        for n_obj in p.night_objectives:
+            if n_obj not in p.completed_night and self._is_night_objective_met(p, n_obj, owned_tiles):
+                p.completed_night.add(n_obj)
+                p.points += 5
+                p.aid_cards += 1
+                if self.phase == 'NIGHT':
+                    self.phase = 'DAY'
+                    for pl in self.players:
+                        if pl.day_objective is None and self.day_deck:
+                            pl.day_objective = self.day_deck.pop()
+
+        if self.phase == 'DAY' and p.day_objective and not p.day_done:
+            if self._is_day_objective_met(p, p.day_objective, owned_tiles):
+                p.day_done = True
+                p.points += 8
 
         # B. Verifica obiettivi Notte (5 punti ciascuno)
         for n_obj in p.night_objectives:
