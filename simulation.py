@@ -220,25 +220,81 @@ class GorillaGameSim:
         elif tile.terrain == 'gruppo':
             self._trigger_group_tile(player, tile)
 
-    def _get_target_coords_for_objectives(self, p: Player) -> Set[Tuple[int, int]]:
-        targets = set(p.group_targets - p.completed_groups)
+    def _score_tile_for_player(self, p: Player, tile: Tile) -> float:
+        """Mattoncino unico di Utility AI: valuta quanto una casella aiuta gli obiettivi + la strategia."""
+        score = 0.0
+        owned_tiles = self.get_player_tiles(p.pid)
+        owned_coords = {t.coord for t in owned_tiles}
+        is_adjacent_to_owned = any(n in owned_coords for n in get_neighbors(tile.coord, self.valid_coords))
+
+        # 1. Bonus massimo per i propri territori Gruppo scoperti da altri (+5 pt immediati)
+        if tile.coord in (p.group_targets - p.completed_groups):
+            score += 150.0
+
+        # 2. Valutazione in base agli Obiettivi Attivi (Notte + Giorno)
         active_objs = [o for o in p.night_objectives if o not in p.completed_night]
         if self.phase == 'DAY' and p.day_objective and not p.day_done:
             active_objs.append(p.day_objective)
 
         for obj in active_objs:
             if obj == 'D_CUORE':
-                targets.add((0, 0))
-                targets.update(get_neighbors((0, 0), self.valid_coords))
+                dist = hex_distance(tile.coord, (0, 0))
+                if dist == 0:
+                    score += 140.0
+                elif dist == 1:
+                    score += 100.0
+                else:
+                    score += max(0.0, 50.0 - dist * 10.0)
+
             elif obj == 'N_POS_AVAMPOSTO':
-                targets.update(c for c in self.valid_coords if hex_distance(c, (0, 0)) <= 3)
-            elif 'PALUDI' in obj or '2P' in obj or obj == 'D_ECOSISTEMA':
-                targets.update(c for c, t in self.board.items() if t.revealed and t.terrain == 'palude' and t.get_females(p.pid) == 0)
-            elif 'MONTAGNE' in obj or '2M' in obj:
-                targets.update(c for c, t in self.board.items() if t.revealed and t.terrain == 'montagna' and t.get_females(p.pid) == 0)
-            elif 'FORESTE' in obj or '2F' in obj or 'ALBERO' in obj:
-                targets.update(c for c, t in self.board.items() if t.revealed and t.terrain == 'foresta' and t.get_females(p.pid) == 0)
-        return targets
+                if hex_distance(tile.coord, (0, 0)) <= 3 and tile.get_females(p.pid) == 0:
+                    score += 80.0
+
+            elif obj == 'N_POS_FRONTIERA' and owned_coords:
+                max_d = max(hex_distance(tile.coord, oc) for oc in owned_coords)
+                if max_d >= 5:
+                    score += 110.0
+                else:
+                    score += max_d * 12.0
+
+            elif obj.startswith('N_CLUST_'):
+                # Premia enormemente i terreni mancanti ADIACENTI a quelli gia' posseduti!
+                if is_adjacent_to_owned and tile.get_females(p.pid) == 0:
+                    if ('2P' in obj or '1P' in obj) and tile.terrain == 'palude':
+                        score += 95.0
+                    if ('2F' in obj or '1F' in obj) and tile.terrain == 'foresta':
+                        score += 95.0
+                    if ('2M' in obj or '1M' in obj) and tile.terrain == 'montagna':
+                        score += 95.0
+
+            elif obj in ('N_COL_4_PALUDI', 'D_ECOSISTEMA') and tile.terrain == 'palude' and tile.get_females(p.pid) == 0:
+                score += 85.0
+            elif obj in ('N_COL_4_MONTAGNE', 'D_ECOSISTEMA') and tile.terrain == 'montagna' and tile.get_females(p.pid) == 0:
+                score += 85.0
+            elif obj in ('N_COL_4_FORESTE', 'N_COL_ALBERO', 'D_ECOSISTEMA') and tile.terrain == 'foresta':
+                if tile.get_females(p.pid) == 0 or ('ALBERO' in obj or obj == 'D_ECOSISTEMA') and not tile.has_tree:
+                    score += 85.0
+
+            elif obj in ('D_RISERVA_TIPO', 'D_RISERVA_CLUST'):
+                # Premia riempire fino all'orlo le caselle gia' iniziate!
+                if tile.get_females(p.pid) > 0 and tile.total_females() < tile.max_capacity():
+                    score += 75.0 + (tile.total_females() * 15.0)
+                elif obj == 'D_RISERVA_CLUST' and is_adjacent_to_owned:
+                    score += 65.0
+
+            elif obj in ('D_EGEMONIA', 'N_POP_BRANCO', 'D_POPOLAZIONE'):
+                if tile.get_females(p.pid) == 0:
+                    score += 60.0
+
+        # 3. Bonus di Personalita' (Archetipo)
+        if p.archetype == 'ecobuilder' and tile.terrain == 'foresta' and not tile.has_tree:
+            score += 45.0
+        elif p.archetype == 'rusher' and tile.get_females(p.pid) == 0:
+            score += 35.0
+        elif p.archetype == 'aggressor' and any(k != p.pid for k in tile.females_by_player):
+            score += 45.0
+
+        return score
 
     def _move_alpha_smart(self, p: Player, food: int, prefer_enemies: bool = False) -> int:
         if food < 1:
@@ -248,29 +304,39 @@ class GorillaGameSim:
         if not adj_coords:
             return food
 
-        goal_coords = self._get_target_coords_for_objectives(p)
-        unrevealed = [self.board[c] for c in adj_coords if not self.board[c].revealed]
-        enemy_occupied = [self.board[c] for c in adj_coords
-                          if self.board[c].revealed and any(k != p.pid for k in self.board[c].females_by_player)]
+        # Trova le caselle rivelate con utilita' piu' alta su tutta la mappa per orientare il cammino
+        revealed_tiles = [t for t in self.board.values() if t.revealed]
+        best_map_tiles = sorted(revealed_tiles, key=lambda t: self._score_tile_for_player(p, t), reverse=True)[:5]
 
-        target_tile = None
-        if prefer_enemies and enemy_occupied:
-            target_tile = random.choice(enemy_occupied)
-        elif goal_coords:
-            # Sceglie l'adiacente che avvicina di piu' l'Alpha alle coordinate dell'obiettivo
-            best_c = min(adj_coords, key=lambda c: min(hex_distance(c, g) for g in goal_coords))
-            if min(hex_distance(best_c, g) for g in goal_coords) < min(hex_distance(p.alpha_pos, g) for g in goal_coords):
-                target_tile = self.board[best_c]
+        best_choice = None
+        best_step_score = -1.0
 
-        if target_tile is None and unrevealed:
-            target_tile = random.choice(unrevealed)
-        elif target_tile is None and enemy_occupied and random.random() < 0.35:
-            target_tile = random.choice(enemy_occupied)
+        for c in adj_coords:
+            t = self.board[c]
+            step_score = 0.0
+            if not t.revealed:
+                # Valore base dell'esplorazione
+                step_score = 55.0 if p.archetype == 'rusher' else 45.0
+            else:
+                step_score = self._score_tile_for_player(p, t)
+                if prefer_enemies and any(k != p.pid for k in t.females_by_player):
+                    step_score += 40.0
 
-        if target_tile:
+            # Aggiunge attrazione gravitazionale verso le migliori caselle obiettivo della mappa
+            if best_map_tiles:
+                min_dist = min(hex_distance(c, bt.coord) for bt in best_map_tiles)
+                curr_dist = min(hex_distance(p.alpha_pos, bt.coord) for bt in best_map_tiles)
+                if min_dist < curr_dist:
+                    step_score += 30.0
+
+            if step_score > best_step_score:
+                best_step_score = step_score
+                best_choice = t
+
+        if best_choice and best_step_score > 10.0:
             food -= 1
-            p.alpha_pos = target_tile.coord
-            self.reveal_tile(p, target_tile)
+            p.alpha_pos = best_choice.coord
+            self.reveal_tile(p, best_choice)
         return food
 
     def _execute_alpha_attack(self, p: Player, food: int, aggressive: bool = False) -> int:
@@ -307,16 +373,11 @@ class GorillaGameSim:
 
     def _spawn_and_expand(self, p: Player, food: int, priority_mode: str) -> int:
         owned_tiles = self.get_player_tiles(p.pid)
-        goal_coords = self._get_target_coords_for_objectives(p)
         valid_spawn = self._get_valid_spawn_tiles(p, owned_tiles)
 
         if valid_spawn:
-            if priority_mode == 'forest_first':
-                valid_spawn.sort(key=lambda x: (x.terrain != 'foresta', x.total_females()))
-            elif priority_mode == 'goal_and_spread':
-                valid_spawn.sort(key=lambda x: (x.coord not in goal_coords, x.total_females()))
-            else:
-                valid_spawn.sort(key=lambda x: x.total_females())
+            # Ordina tutte le caselle candidate usando il mattoncino di utilita' unificato!
+            valid_spawn.sort(key=lambda t: self._score_tile_for_player(p, t), reverse=True)
 
             for target in valid_spawn:
                 while (p.cubs > 0 and food >= 1 and target.total_females() < target.max_capacity()
@@ -329,7 +390,7 @@ class GorillaGameSim:
                     target.add_female(p.pid, 1)
                     food -= 2
 
-        # Spostamento femmine verso caselle adiacenti libere (privilegiando gli obiettivi)
+        # Spostamento femmine verso caselle adiacenti con punteggio di utilita' maggiore
         if food >= 1:
             for t in self.get_player_tiles(p.pid):
                 if t.get_females(p.pid) >= 2 and food >= 1:
@@ -337,7 +398,7 @@ class GorillaGameSim:
                                if self.board[c].revealed and self.board[c].total_females() < self.board[c].max_capacity()
                                and self.board[c].get_females(p.pid) == 0]
                     if adj_rev:
-                        adj_rev.sort(key=lambda x: x.coord not in goal_coords)
+                        adj_rev.sort(key=lambda x: self._score_tile_for_player(p, x), reverse=True)
                         dest = adj_rev[0]
                         t.remove_female(p.pid, 1)
                         dest.add_female(p.pid, 1)
