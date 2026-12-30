@@ -230,37 +230,62 @@ with tab_stats:
     n_runs = st.slider("Numero di partite simulate", min_value=200, max_value=3000, value=1000, step=200)
     if st.button("🚀 Lancia Simulazione Monte Carlo"):
         ARCHETYPES = ['breeder', 'scout_explorer', 'ecobuilder', 'aggressor', 'goal_rusher', 'random_bot']
-        ALL_OBJS = NIGHT_DECK + DAY_DECK
+        ALL_OBJS = NIGHT_DECK + DAY_DECK + ['TARGET_GRUPPO']
 
         wins = {a: 0 for a in ARCHETYPES}
         obj_drawn = {o: 0 for o in ALL_OBJS}
         obj_completed = {o: 0 for o in ALL_OBJS}
         obj_led_to_win = {o: 0 for o in ALL_OBJS}
-        score_records = list()
+
+        win_breakdown = {a: {"1° Notte": 0, "Extra (2°Notte/Gruppo)": 0, "Giorno": 0, "Bonus Vel/Segr": 0, "Maggioranze": 0} for a in ARCHETYPES}
+        winner_extra_profile = {"Nessun Extra": 0, "Solo 2° Notte": 0, "Solo Gruppo": 0, "Entrambi (2° Notte + Gruppo)": 0}
 
         tot_turns = 0
         tot_trees = 0
         tot_attacks = 0
-        tot_groups_done = 0
+        maj_comebacks = 0
+        min_winner_pts = 999
 
         prog = st.progress(0, text="Simulazione partite in corso...")
         for i in range(n_runs):
             deck_a = ARCHETYPES.copy()
             random.shuffle(deck_a)
             s = GorillaGameSim(num_players=6, archetypes=deck_a)
-            w_arch, turns, trees = s.run(max_turns=40)
+            w_arch, turns, trees = s.run(max_turns=80)
 
             wins[w_arch] += 1
             tot_turns += turns
             tot_trees += trees
             tot_attacks += getattr(s, 'total_attacks', 0)
-            tot_groups_done += sum(len(pl.completed_groups) for pl in s.players)
 
             ranked = sorted(s.players, key=lambda x: (x.points, s.get_player_total_females(x.pid)), reverse=True)
-            score_records.append({"Punti": ranked[0].points, "Strategia": ranked[0].archetype})
+            wp = ranked[0]
+            second_p = ranked[1]
+            if wp.points < min_winner_pts:
+                min_winner_pts = wp.points
+
+            if (wp.points - wp.pts_maj) < (second_p.points - second_p.pts_maj):
+                maj_comebacks += 1
+
+            win_breakdown[wp.archetype]["1° Notte"] += wp.pts_night
+            win_breakdown[wp.archetype]["Extra (2°Notte/Gruppo)"] += wp.pts_extra
+            win_breakdown[wp.archetype]["Giorno"] += wp.pts_day
+            win_breakdown[wp.archetype]["Bonus Vel/Segr"] += wp.pts_bonus
+            win_breakdown[wp.archetype]["Maggioranze"] += wp.pts_maj
+
+            w_has_2n = len(wp.night_objectives) >= 2 and (wp.night_objectives[1] in wp.completed_night)
+            w_has_g = len(wp.completed_groups) > 0
+            if w_has_2n and w_has_g:
+                winner_extra_profile["Entrambi (2° Notte + Gruppo)"] += 1
+            elif w_has_2n:
+                winner_extra_profile["Solo 2° Notte"] += 1
+            elif w_has_g:
+                winner_extra_profile["Solo Gruppo"] += 1
+            else:
+                winner_extra_profile["Nessun Extra"] += 1
 
             for pl in s.players:
-                is_w = (pl.pid == ranked[0].pid)
+                is_w = (pl.pid == wp.pid)
                 for no in pl.night_objectives:
                     obj_drawn[no] += 1
                     if no in pl.completed_night:
@@ -274,27 +299,27 @@ with tab_stats:
                         obj_completed[do] += 1
                         if is_w:
                             obj_led_to_win[do] += 1
+                if len(pl.group_targets) > 0:
+                    obj_drawn['TARGET_GRUPPO'] += 1
+                    if len(pl.completed_groups) > 0:
+                        obj_completed['TARGET_GRUPPO'] += 1
+                        if is_w:
+                            obj_led_to_win['TARGET_GRUPPO'] += 1
 
             if (i + 1) % max(1, (n_runs // 20)) == 0 or (i + 1) == n_runs:
                 prog.progress((i + 1) / n_runs, text=f"Completate {i + 1}/{n_runs} partite...")
         prog.empty()
 
-        # Salva TUTTO in session_state cosi' i risultati NON spariscono mai cambiando pagina!
         st.session_state.mc_results = {
-            "n_runs": n_runs,
-            "wins": wins,
-            "tot_turns": tot_turns,
-            "tot_trees": tot_trees,
-            "tot_attacks": tot_attacks,
-            "tot_groups_done": tot_groups_done,
-            "score_records": score_records,
-            "obj_drawn": obj_drawn,
-            "obj_completed": obj_completed,
-            "obj_led_to_win": obj_led_to_win,
+            "n_runs": n_runs, "wins": wins, "tot_turns": tot_turns,
+            "tot_trees": tot_trees, "tot_attacks": tot_attacks,
+            "maj_comebacks": maj_comebacks, "min_winner_pts": min_winner_pts,
+            "win_breakdown": win_breakdown, "winner_extra_profile": winner_extra_profile,
+            "obj_drawn": obj_drawn, "obj_completed": obj_completed, "obj_led_to_win": obj_led_to_win,
         }
 
     # --- VISUALIZZAZIONE PERSISTENTE DA SESSION_STATE ---
-    if "mc_results" in st.session_state:
+    if "mc_results" in st.session_state and "winner_extra_profile" in st.session_state.mc_results:
         res = st.session_state.mc_results
         nr = res["n_runs"]
         STRATEGY_COLORS = {
@@ -302,12 +327,12 @@ with tab_stats:
             'scout_explorer': '#ab47bc', 'aggressor': '#ff1744', 'random_bot': '#78909c'
         }
 
-        st.subheader(f"📌 Metriche Medie su {nr} Partite")
+        st.subheader(f"📌 Metriche Medie su {nr} Partite (Punteggio Minimo Vincitore: {res['min_winner_pts']} pt)")
         k1, k2, k3, k4 = st.columns(4)
         k1.metric("Durata Media", f"{res['tot_turns'] / nr:.1f} turni")
         k2.metric("Alberi Piantati", f"{res['tot_trees'] / nr:.2f} / partita")
         k3.metric("Aggressioni Alpha", f"{res['tot_attacks'] / nr:.2f} / partita")
-        k4.metric("Territori Gruppo Raggiunti", f"{res['tot_groups_done'] / nr:.2f} / partita")
+        k4.metric("Ribaltamenti da Maggioranze", f"{res['maj_comebacks'] / nr * 100:.1f}%")
 
         st.divider()
 
@@ -320,78 +345,84 @@ with tab_stats:
             fig_w = px.bar(
                 df_w, x="Strategia", y="Vittorie (%)", color="Strategia",
                 color_discrete_map=STRATEGY_COLORS, text="Vittorie (%)",
-                title="Win-Rate Globale per Archetipo Strategico"
+                title="1. Win-Rate Globale per Strategia"
             )
             fig_w.update_traces(texttemplate='%{text}%', textposition='outside')
-            fig_w.update_layout(showlegend=False, yaxis_range=[0, max(df_w["Vittorie (%)"]) * 1.18])
+            fig_w.update_layout(showlegend=False, yaxis_range=list((0, max(df_w["Vittorie (%)"]) * 1.18)))
             st.plotly_chart(fig_w, use_container_width=True)
 
         with col2:
-            df_scores = pd.DataFrame(res["score_records"])
-            df_grouped = df_scores.groupby(["Punti", "Strategia"]).size().reset_index(name="Partite Vinte")
-            fig_s = px.bar(
-                df_grouped, x="Punti", y="Partite Vinte", color="Strategia",
-                color_discrete_map=STRATEGY_COLORS, barmode="stack",
-                title="Distribuzione Punteggi del Vincitore (per Strategia)"
+            bd_rows = list()
+            for arch, w_cnt in res["wins"].items():
+                if w_cnt > 0:
+                    for cat, pts_sum in res["win_breakdown"][arch].items():
+                        bd_rows.append({"Strategia": arch, "Fonte Punti": cat, "Punti Medi": round(pts_sum / w_cnt, 2)})
+            df_bd = pd.DataFrame(bd_rows)
+            fig_bd = px.bar(
+                df_bd, x="Strategia", y="Punti Medi", color="Fonte Punti", barmode="stack",
+                title="2. DNA della Vittoria (Composizione Media Punti)"
             )
-            fig_s.update_xaxes(dtick=1)
-            st.plotly_chart(fig_s, use_container_width=True)
+            st.plotly_chart(fig_bd, use_container_width=True)
+
+        df_ex = pd.DataFrame({
+            "Extra Completati dal Vincitore": list(res["winner_extra_profile"].keys()),
+            "Partite Vinte": list(res["winner_extra_profile"].values())
+        })
+        fig_pie = px.pie(
+            df_ex, names="Extra Completati dal Vincitore", values="Partite Vinte", hole=0.4,
+            title="3. Obiettivi Extra nei Vincitori (Totale = 100%)"
+        )
+        st.plotly_chart(fig_pie, use_container_width=True)
 
         st.divider()
 
         rows = list()
-        for o in (NIGHT_DECK + DAY_DECK):
+        for o in (NIGHT_DECK + ['TARGET_GRUPPO'] + DAY_DECK):
             drawn = res["obj_drawn"][o]
             comp = res["obj_completed"][o]
             led_w = res["obj_led_to_win"][o]
             c_rate = (comp / drawn * 100) if drawn > 0 else 0
             w_rate = (led_w / comp * 100) if comp > 0 else 0
             impact_idx = round((c_rate / 100.0) * (w_rate / 100.0), 3)
+            fase_lbl = "Gruppo (5 pt)" if o == 'TARGET_GRUPPO' else ("Notte (5 pt)" if o.startswith("N_") else "Giorno (8 pt)")
+            desc_lbl = "Raggiungi il tuo territorio Gruppo scoperto da altri" if o == 'TARGET_GRUPPO' else OBJ_DESC.get(o, "")
             rows.append({
-                "Obiettivo": o,
-                "Fase": "Notte (5 pt)" if o.startswith("N_") else "Giorno (8 pt)",
-                "Descrizione": OBJ_DESC.get(o, ""),
+                "Obiettivo": o, "Fase": fase_lbl, "Descrizione": desc_lbl,
                 "% Completamento": round(c_rate, 1),
                 "% Vittoria se Completato": round(w_rate, 1),
                 "Indice Impatto (0-1)": impact_idx
             })
         df_obj = pd.DataFrame(rows)
 
-        c_obj1, c_obj2 = st.columns([1.2, 1])
-        with c_obj1:
-            fig_bar_obj = px.bar(
-                df_obj.sort_values("% Completamento", ascending=True),
-                x="% Completamento", y="Obiettivo", color="Fase", orientation="h",
-                color_discrete_map={"Notte (5 pt)": "#42a5f5", "Giorno (8 pt)": "#ffa726"},
-                text="% Completamento",
-                title="Tasso di Completamento delle 18 Carte Obiettivo"
-            )
-            fig_bar_obj.update_traces(texttemplate='%{text}%', textposition='outside')
-            fig_bar_obj.update_layout(height=550, xaxis_range=[0, 100])
-            st.plotly_chart(fig_bar_obj, use_container_width=True)
+        fig_scatter = px.scatter(
+            df_obj, x="% Completamento", y="% Vittoria se Completato",
+            size="Indice Impatto (0-1)", color="Fase", text="Obiettivo",
+            hover_data=list(("Descrizione", "Indice Impatto (0-1)")),
+            color_discrete_map={"Notte (5 pt)": "#42a5f5", "Gruppo (5 pt)": "#ab47bc", "Giorno (8 pt)": "#ffa726"},
+            title="4. Mappa di Bilanciamento (Notte + Gruppo + Giorno) con Curva Iso-Impatto"
+        )
+        fig_scatter.update_traces(textposition="top center", textfont=dict(size=10))
+        x_curve = [x for x in range(12, 75)]
+        y_curve = [1550.0 / x for x in x_curve]
+        fig_scatter.add_trace(go.Scatter(
+            x=x_curve, y=y_curve, mode="lines",
+            line=dict(color="rgba(255, 255, 255, 0.35)", dash="dash", width=2),
+            name="Curva Iso-Impatto Ideale (I = 0.155)"
+        ))
+        fig_scatter.update_layout(height=620, xaxis_range=list((0, 75)), yaxis_range=list((0, 100)))
+        st.plotly_chart(fig_scatter, use_container_width=True)
 
-        with c_obj2:
-            fig_scatter = px.scatter(
-                df_obj, x="% Completamento", y="% Vittoria se Completato",
-                size="Indice Impatto (0-1)", color="Fase", hover_name="Obiettivo",
-                hover_data=["Descrizione", "Indice Impatto (0-1)"],
-                color_discrete_map={"Notte (5 pt)": "#42a5f5", "Giorno (8 pt)": "#ffa726"},
-                title="Mappa di Bilanciamento (Completamento vs Vittoria)"
-            )
-            fig_scatter.update_layout(height=550)
-            st.plotly_chart(fig_scatter, use_container_width=True)
-
-        st.subheader("📋 Tabella Dettagliata & Esportazione Report Completo")
+        st.subheader("📋 Tabella Dettagliata & Esportazione CSV")
         st.dataframe(df_obj, use_container_width=True, hide_index=True)
 
-        # Costruisce un CSV completo che include KPI globali + Win-Rate Strategie + Tabella Obiettivi
         summary_lines = [
             "=== RIEPILOGO GENERALE SIMULAZIONE ===",
             f"Partite Simulate,{nr}",
+            f"Punteggio Minimo Vincitore,{res['min_winner_pts']}",
             f"Durata Media (turni),{res['tot_turns'] / nr:.2f}",
             f"Alberi Piantati per Partita,{res['tot_trees'] / nr:.2f}",
             f"Aggressioni Alpha per Partita,{res['tot_attacks'] / nr:.2f}",
-            f"Territori Gruppo Completati per Partita,{res['tot_groups_done'] / nr:.2f}",
+            f"Ribaltamenti da Maggioranze (%),{res['maj_comebacks'] / nr * 100:.1f}%",
             "",
             "=== WIN-RATE PER STRATEGIA ===",
             "Strategia,Vittorie,Win-Rate (%)"
@@ -399,8 +430,8 @@ with tab_stats:
         for st_name, w_cnt in res["wins"].items():
             summary_lines.append(f"{st_name},{w_cnt},{w_cnt / nr * 100:.1f}%")
         summary_lines.append("")
-        summary_lines.append("=== DETTAGLIO 18 CARTE OBIETTIVO ===")
+        summary_lines.append("=== DETTAGLIO OBIETTIVI ===")
 
         full_csv = ("\n".join(summary_lines) + "\n" + df_obj.to_csv(index=False)).encode('utf-8')
-        st.download_button("⬇️ Scarica Report Completo (KPI + Strategie + Obiettivi CSV)", data=full_csv,
+        st.download_button("⬇️ Scarica Report Completo (CSV)", data=full_csv,
                            file_name="gorilla_full_simulation_report.csv", mime="text/csv")

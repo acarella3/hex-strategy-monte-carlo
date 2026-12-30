@@ -88,9 +88,15 @@ class Player:
     aid_cards: int = 1
     leftover_food: int = 0
     points: int = 0
+    pts_night: int = 0
+    pts_extra: int = 0
+    pts_day: int = 0
+    pts_bonus: int = 0
+    pts_maj: int = 0
     tiles_revealed: int = 0
     night_objectives: List[str] = field(default_factory=list)
     completed_night: Set[str] = field(default_factory=set)
+    secret_night_candidate: Optional[str] = None
     day_objective: Optional[str] = None
     day_done: bool = False
     group_targets: Set[Tuple[int, int]] = field(default_factory=set)
@@ -286,11 +292,14 @@ class GorillaGameSim:
 
         # 3. Bonus di Personalita' (Archetipo)
         if p.archetype == 'ecobuilder' and tile.terrain == 'foresta' and not tile.has_tree:
-            score += 40.0
+            # Concentra le femmine su una foresta gia' avviata per arrivare subito a 4 e piantare l'Albero!
+            score += 45.0 + (tile.total_females() * 20.0)
         elif p.archetype == 'rusher' and tile.get_females(p.pid) == 0:
             score += 30.0
         elif p.archetype == 'aggressor' and any(k != p.pid for k in tile.females_by_player):
-            score += 45.0
+            # Preferisce bersagli con poche femmine (piu' economici da attaccare)
+            enemy_cnt = sum(cnt for k, cnt in tile.females_by_player.items() if k != p.pid)
+            score += 75.0 - (enemy_cnt * 12.0)
 
         return score
 
@@ -456,6 +465,22 @@ class GorillaGameSim:
         relevant.add((0, 0))
         return {coord: self._score_tile_for_player(p, self.board[coord]) for coord in relevant}
 
+    def _needs_tree_for_objective(self, p: Player) -> bool:
+        active = [o for o in p.night_objectives if o not in p.completed_night]
+        if self.phase == 'DAY' and p.day_objective and not p.day_done:
+            active.append(p.day_objective)
+        return any(o in ('N_COL_ALBERO', 'D_ECOSISTEMA') for o in active)
+
+    def _try_build_tree(self, p: Player, food: int) -> int:
+        if food < 1:
+            return food
+        for t in self.get_player_tiles(p.pid):
+            if t.terrain == 'foresta' and t.total_females() == 4 and not t.has_tree:
+                food -= 1
+                t.has_tree = True
+                break
+        return food
+
     def play_turn(self, p: Player):
         owned_tiles = self.get_player_tiles(p.pid)
         food = sum(t.food_production_for(p.pid) for t in owned_tiles)
@@ -463,51 +488,50 @@ class GorillaGameSim:
 
         tile_scores = self._compute_local_tile_scores(p) if p.archetype != 'random_bot' else {}
         tot_f = self.get_player_total_females(p.pid)
+        needs_tree = self._needs_tree_for_objective(p) if p.archetype != 'random_bot' else False
 
-        # --- 6 STRATEGIE CON GESTIONE ECONOMICA REALISTICA ---
         if p.archetype == 'breeder':
-            # 1 passo Alpha -> 100% del resto in nuove femmine
             food = self._move_alpha_smart(p, food, tile_scores, max_steps=1)
+            if needs_tree:
+                food = self._try_build_tree(p, food)
             food = self._spawn_and_expand(p, food, tile_scores, allow_walk=False)
             if food == 1:
                 food = self._place_betas(p, food)
 
         elif p.archetype == 'scout_explorer':
-            # Prima garantisce crescita base se ha poche femmine, poi fa correre l'Alpha fino a 3 passi!
             if tot_f < 6 and food >= 2:
                 food = self._spawn_and_expand(p, food - 1, tile_scores, allow_walk=False) + 1
             food = self._move_alpha_smart(p, food, tile_scores, max_steps=3, prefer_unknown=True)
+            if needs_tree:
+                food = self._try_build_tree(p, food)
             food = self._spawn_and_expand(p, food, tile_scores, allow_walk=False)
             if food == 1:
                 food = self._place_betas(p, food)
 
         elif p.archetype == 'ecobuilder':
-            # 1 passo Alpha -> Costruisce Alberi -> Concentra femmine sulle foreste
             food = self._move_alpha_smart(p, food, tile_scores, max_steps=1)
-            for t in self.get_player_tiles(p.pid):
-                if t.terrain == 'foresta' and t.total_females() == 4 and not t.has_tree and food >= 1:
-                    food -= 1
-                    t.has_tree = True
-                    break
+            food = self._try_build_tree(p, food)
             food = self._spawn_and_expand(p, food, tile_scores, allow_walk=False)
             if food == 1:
                 food = self._place_betas(p, food)
 
         elif p.archetype == 'aggressor':
-            # Prima costruisce una base economica (almeno 5 femmine), poi caccia e assalta a fondo!
             if tot_f < 5 and food >= 2:
                 food = self._move_alpha_smart(p, food, tile_scores, max_steps=1, prefer_enemies=True)
                 food = self._spawn_and_expand(p, food, tile_scores, allow_walk=False)
             else:
                 food = self._move_alpha_smart(p, food, tile_scores, max_steps=2, prefer_enemies=True)
+                if needs_tree:
+                    food = self._try_build_tree(p, food)
                 food = self._execute_alpha_attack(p, food, aggressive=True)
                 food = self._spawn_and_expand(p, food, tile_scores, allow_walk=False)
             if food == 1:
                 food = self._place_betas(p, food)
 
         elif p.archetype == 'goal_rusher':
-            # Cresce rapidamente e sposta femmine SOLO quando ha surplus per chiudere un obiettivo
             food = self._move_alpha_smart(p, food, tile_scores, max_steps=1)
+            if needs_tree:
+                food = self._try_build_tree(p, food)
             can_walk = (tot_f >= 5 and food >= 3)
             food = self._spawn_and_expand(p, food, tile_scores, allow_walk=can_walk)
             food = self._execute_alpha_attack(p, food, aggressive=False)
@@ -574,16 +598,16 @@ class GorillaGameSim:
                     return True
             return False
 
-        # Portati a 3 territori con i nomi esatti di objectives_data.py!
+        # In _is_night_objective_met:
         elif obj_name == 'N_COL_3_PALUDI':
-            return sum(1 for t in owned_tiles if t.terrain == 'palude') >= 3
+            return sum(1 for t in owned_tiles if t.terrain == 'palude') >= 2 and len(owned_tiles) >= 3
         elif obj_name == 'N_COL_3_MONTAGNE':
-            return sum(1 for t in owned_tiles if t.terrain == 'montagna') >= 3
+            return sum(1 for t in owned_tiles if t.terrain == 'montagna') >= 2 and len(owned_tiles) >= 3
         elif obj_name == 'N_COL_3_FORESTE':
-            return sum(1 for t in owned_tiles if t.terrain == 'foresta') >= 3
+            return sum(1 for t in owned_tiles if t.terrain == 'foresta') >= 2 and len(owned_tiles) >= 3
+
         elif obj_name == 'N_COL_ALBERO':
-            has_tree = any(t.terrain == 'foresta' and t.has_tree for t in owned_tiles)
-            return has_tree and len(owned_tiles) >= 3
+            return any(t.terrain == 'foresta' and t.has_tree for t in owned_tiles)
 
         elif obj_name == 'N_POS_AVAMPOSTO':
             inner = sum(1 for t in owned_tiles if hex_distance(t.coord, (0, 0)) <= 3)
@@ -595,36 +619,31 @@ class GorillaGameSim:
             total_betas = sum(cnt for owner, cnt in self.edge_betas.values() if owner == p.pid)
             return len(owned_tiles) >= 2 and total_betas >= 2
         elif obj_name == 'N_POP_BRANCO':
-            return len(owned_tiles) >= 4 and self.get_player_total_females(p.pid) >= 9
+            return len(owned_tiles) >= 5 and self.get_player_total_females(p.pid) >= 10
 
         return False
 
     def _is_day_objective_met(self, p: Player, obj_name: str, owned_tiles: List[Tile]) -> bool:
         if obj_name == 'D_CUORE':
-            # Controlla il centro (0,0) oppure almeno 2 esagoni nell'area centrale (raggio <= 2)
             center_ok = self.board[(0, 0)].get_females(p.pid) > 0
             core_cnt = sum(1 for t in owned_tiles if hex_distance(t.coord, (0, 0)) <= 2)
             return center_ok or (core_cnt >= 3)
 
         elif obj_name == 'D_RISERVA_TIPO':
-            full_m = sum(1 for t in owned_tiles if t.terrain == 'montagna' and t.total_females() == t.max_capacity())
-            full_p = sum(1 for t in owned_tiles if t.terrain == 'palude' and t.total_females() == t.max_capacity())
-            full_f = sum(1 for t in owned_tiles if t.terrain == 'foresta' and t.total_females() == t.max_capacity())
-            return full_m >= 1 and full_p >= 1 and full_f >= 1
+            full_cnt = sum(1 for t in owned_tiles if t.total_females() == t.max_capacity())
+            return full_cnt >= 3
 
         elif obj_name == 'D_RISERVA_CLUST':
-            # Alzato a 5 adiacenti con almeno 4 pieni per rallentarlo
             for comp in self._get_owned_clusters(owned_tiles):
                 full_in_comp = sum(1 for t in comp if t.total_females() == t.max_capacity())
-                if len(comp) >= 5 and full_in_comp >= 4:
+                if len(comp) >= 5 and full_in_comp >= 5:
                     return True
             return False
 
         elif obj_name == 'D_ECOSISTEMA':
-            # 1 Foresta con Albero + 1 Montagna + 1 Palude (ciascuna con >= 2 femmine)
             f_tree = sum(1 for t in owned_tiles if t.terrain == 'foresta' and t.has_tree)
-            m_cnt = sum(1 for t in owned_tiles if t.terrain == 'montagna' and t.get_females(p.pid) >= 2)
-            p_cnt = sum(1 for t in owned_tiles if t.terrain == 'palude' and t.get_females(p.pid) >= 2)
+            m_cnt = sum(1 for t in owned_tiles if t.terrain == 'montagna')
+            p_cnt = sum(1 for t in owned_tiles if t.terrain == 'palude')
             return f_tree >= 1 and m_cnt >= 1 and p_cnt >= 1
 
         elif obj_name == 'D_EGEMONIA':
@@ -638,45 +657,69 @@ class GorillaGameSim:
     def evaluate_player_objectives(self, p: Player):
         owned_tiles = self.get_player_tiles(p.pid)
 
+        # A. Territori Gruppo scoperti da altri (+5 pt)
         for g_coord in p.group_targets:
             if g_coord not in p.completed_groups and self.board[g_coord].get_females(p.pid) >= 1:
                 p.completed_groups.add(g_coord)
+                p.pts_extra += 5
                 p.points += 5
 
-        for n_obj in p.night_objectives:
+        # B. Obiettivi Notte (5 pt + 1 pt primo a completarlo, oppure tenuto segreto in fase Giorno per +1 pt finale)
+        for idx, n_obj in enumerate(p.night_objectives):
             if n_obj not in p.completed_night and self._is_night_objective_met(p, n_obj, owned_tiles):
                 p.completed_night.add(n_obj)
-                p.points += 5
                 p.aid_cards += 1
+                if idx == 0:
+                    p.pts_night += 5
+                else:
+                    p.pts_extra += 5
+                p.points += 5
+
                 if self.phase == 'NIGHT':
+                    # Primo giocatore in assoluto a chiudere Notte -> +1 pt bonus velocita'!
+                    p.pts_bonus += 1
+                    p.points += 1
                     self.phase = 'DAY'
                     for pl in self.players:
                         if pl.day_objective is None and self.day_deck:
                             pl.day_objective = self.day_deck.pop()
+                elif p.secret_night_candidate is None:
+                    # Completato durante fase Giorno -> candidato al +1 pt segretezza a fine partita!
+                    p.secret_night_candidate = n_obj
 
+        # C. Obiettivo Giorno (8 pt + 1 pt al primo giocatore che lo raggiunge)
         if self.phase == 'DAY' and p.day_objective and not p.day_done:
             if self._is_day_objective_met(p, p.day_objective, owned_tiles):
+                is_first_day = not any(other.day_done for other in self.players)
                 p.day_done = True
+                p.pts_day += 8
                 p.points += 8
+                if is_first_day:
+                    p.pts_bonus += 1
+                    p.points += 1
 
-        # B. Verifica obiettivi Notte (5 punti ciascuno)
-        for n_obj in p.night_objectives:
-            if n_obj not in p.completed_night and self._is_night_objective_met(p, n_obj, owned_tiles):
-                p.completed_night.add(n_obj)
-                p.points += 5
-                p.aid_cards += 1
-                # Transizione globale Notte -> Giorno: tutti pescano l'obiettivo Giorno
-                if self.phase == 'NIGHT':
-                    self.phase = 'DAY'
-                    for pl in self.players:
-                        if pl.day_objective is None:
-                            pl.day_objective = random.choice(DAY_DECK)
+    def calculate_final_winner(self) -> str:
+        # 1. Verifica mantenimento obiettivo Notte segreto (+1 pt)
+        for p in self.players:
+            if p.secret_night_candidate is not None:
+                owned = self.get_player_tiles(p.pid)
+                if self._is_night_objective_met(p, p.secret_night_candidate, owned):
+                    p.pts_bonus += 1
+                    p.points += 1
 
-        # C. Verifica obiettivo Giorno (8 punti)
-        if self.phase == 'DAY' and p.day_objective and not p.day_done:
-            if self._is_day_objective_met(p, p.day_objective, owned_tiles):
-                p.day_done = True
-                p.points += 8
+        # 2. Maggioranze (+3 pt femmine, +3 pt territori)
+        max_f = max(self.get_player_total_females(p.pid) for p in self.players)
+        max_t = max(len(self.get_player_tiles(p.pid)) for p in self.players)
+        for p in self.players:
+            if self.get_player_total_females(p.pid) == max_f and max_f > 0:
+                p.pts_maj += 3
+                p.points += 3
+            if len(self.get_player_tiles(p.pid)) == max_t and max_t > 0:
+                p.pts_maj += 3
+                p.points += 3
+
+        winner = max(self.players, key=lambda x: (x.points, self.get_player_total_females(x.pid)))
+        return winner.archetype
 
     def _get_valid_spawn_tiles(self, p: Player, owned_tiles: List[Tile]) -> List[Tile]:
         candidates = set()
@@ -688,17 +731,6 @@ class GorillaGameSim:
                 if n_tile.revealed and n_tile.total_females() == 0:
                     candidates.add(n_coord)
         return [self.board[c] for c in candidates]
-
-    def calculate_final_winner(self) -> str:
-        max_f = max(self.get_player_total_females(p.pid) for p in self.players)
-        max_t = max(len(self.get_player_tiles(p.pid)) for p in self.players)
-        for p in self.players:
-            if self.get_player_total_females(p.pid) == max_f and max_f > 0:
-                p.points += 3
-            if len(self.get_player_tiles(p.pid)) == max_t and max_t > 0:
-                p.points += 3
-        winner = max(self.players, key=lambda x: (x.points, self.get_player_total_females(x.pid)))
-        return winner.archetype
 
     def run(self, max_turns: int = 50) -> Tuple[str, int, int]:
         for t in range(1, max_turns + 1):
