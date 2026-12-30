@@ -24,22 +24,18 @@ def get_neighbors(coord: Tuple[int, int], valid_coords: Set[Tuple[int, int]]) ->
     q, r = coord
     return [(q + dq, r + dr) for dq, dr in HEX_DIRECTIONS if (q + dq, r + dr) in valid_coords]
 
+GRID_COORDS = generate_hex_grid(5)
+GRID_SET = set(GRID_COORDS)
+NEIGHBORS_MAP: Dict[Tuple[int, int], List[Tuple[int, int]]] = {
+    c: get_neighbors(c, GRID_SET) for c in GRID_COORDS
+}
+
 def hex_distance(c1: Tuple[int, int], c2: Tuple[int, int]) -> int:
     q1, r1 = c1
     q2, r2 = c2
     return max(abs(q1 - q2), abs(r1 - r2), abs((-q1 - r1) - (-q2 - r2)))
 
-NIGHT_DECK = [
-    'N_CLUST_2P_1M', 'N_CLUST_2F_1P', 'N_CLUST_2M_1F', 'N_CLUST_1F_1P_1M',
-    'N_COL_4_PALUDI', 'N_COL_4_MONTAGNE', 'N_COL_4_FORESTE', 'N_COL_ALBERO',
-    'N_POS_AVAMPOSTO', 'N_POS_FRONTIERA', 'N_DIF_BLINDATO', 'N_POP_BRANCO'
-]
-
-DAY_DECK = [
-    'D_CUORE', 'D_RISERVA_TIPO', 'D_RISERVA_CLUST',
-    'D_ECOSISTEMA', 'D_EGEMONIA', 'D_POPOLAZIONE'
-]
-
+from objectives_data import OBJECTIVES_INFO, NIGHT_DECK, DAY_DECK
 
 # --- 2. STRUTTURE DATI DEL GIOCO (Co-occupazione + Obiettivi + Gruppi) ---
 @dataclass
@@ -146,7 +142,7 @@ class GorillaGameSim:
                 self.board[coord] = Tile(coord=coord, terrain=t_type, group_pid=g_owner)
 
         if not archetypes:
-            archetypes = (['rusher', 'ecobuilder', 'aggressor'] * 2)[:num_players]
+            archetypes = ['breeder', 'scout_explorer', 'ecobuilder', 'aggressor', 'goal_rusher', 'random_bot'][:num_players]
 
         self.players: List[Player] = []
         for i in range(num_players):
@@ -221,15 +217,18 @@ class GorillaGameSim:
             self._trigger_group_tile(player, tile)
 
     def _score_tile_for_player(self, p: Player, tile: Tile) -> float:
-        """Mattoncino unico di Utility AI: valuta quanto una casella aiuta gli obiettivi + la strategia."""
+        """Mattoncino unico di Utility AI con gradiente di marcia verso gli obiettivi."""
         score = 0.0
         owned_tiles = self.get_player_tiles(p.pid)
         owned_coords = {t.coord for t in owned_tiles}
         is_adjacent_to_owned = any(n in owned_coords for n in get_neighbors(tile.coord, self.valid_coords))
 
-        # 1. Bonus massimo per i propri territori Gruppo scoperti da altri (+5 pt immediati)
+        # 1. Bonus massimo per i propri territori Gruppo scoperti da altri
         if tile.coord in (p.group_targets - p.completed_groups):
-            score += 150.0
+            score += 160.0
+        elif p.group_targets - p.completed_groups:
+            min_g_dist = min(hex_distance(tile.coord, gc) for gc in (p.group_targets - p.completed_groups))
+            score += max(0.0, 70.0 - min_g_dist * 12.0)
 
         # 2. Valutazione in base agli Obiettivi Attivi (Notte + Giorno)
         active_objs = [o for o in p.night_objectives if o not in p.completed_night]
@@ -239,26 +238,24 @@ class GorillaGameSim:
         for obj in active_objs:
             if obj == 'D_CUORE':
                 dist = hex_distance(tile.coord, (0, 0))
-                if dist == 0:
-                    score += 140.0
-                elif dist == 1:
-                    score += 100.0
+                if dist <= 2:
+                    score += 130.0 - (dist * 10.0)
                 else:
-                    score += max(0.0, 50.0 - dist * 10.0)
+                    # Gradiente continuo: spinge le femmine a marciare dai vertici verso il centro!
+                    score += max(0.0, 90.0 - dist * 15.0)
 
             elif obj == 'N_POS_AVAMPOSTO':
-                if hex_distance(tile.coord, (0, 0)) <= 3 and tile.get_females(p.pid) == 0:
-                    score += 80.0
+                dist = hex_distance(tile.coord, (0, 0))
+                if dist <= 3 and tile.get_females(p.pid) == 0:
+                    score += 100.0
+                else:
+                    score += max(0.0, 75.0 - dist * 12.0)
 
             elif obj == 'N_POS_FRONTIERA' and owned_coords:
                 max_d = max(hex_distance(tile.coord, oc) for oc in owned_coords)
-                if max_d >= 5:
-                    score += 110.0
-                else:
-                    score += max_d * 12.0
+                score += 110.0 if max_d >= 5 else (max_d * 14.0)
 
             elif obj.startswith('N_CLUST_'):
-                # Premia enormemente i terreni mancanti ADIACENTI a quelli gia' posseduti!
                 if is_adjacent_to_owned and tile.get_females(p.pid) == 0:
                     if ('2P' in obj or '1P' in obj) and tile.terrain == 'palude':
                         score += 95.0
@@ -267,76 +264,119 @@ class GorillaGameSim:
                     if ('2M' in obj or '1M' in obj) and tile.terrain == 'montagna':
                         score += 95.0
 
-            elif obj in ('N_COL_4_PALUDI', 'D_ECOSISTEMA') and tile.terrain == 'palude' and tile.get_females(p.pid) == 0:
-                score += 85.0
-            elif obj in ('N_COL_4_MONTAGNE', 'D_ECOSISTEMA') and tile.terrain == 'montagna' and tile.get_females(p.pid) == 0:
-                score += 85.0
+            elif obj in ('N_COL_4_PALUDI', 'D_ECOSISTEMA') and tile.terrain == 'palude':
+                if tile.get_females(p.pid) == 0 or (obj == 'D_ECOSISTEMA' and tile.get_females(p.pid) < 2):
+                    score += 95.0
+            elif obj in ('N_COL_4_MONTAGNE', 'D_ECOSISTEMA') and tile.terrain == 'montagna':
+                if tile.get_females(p.pid) == 0 or (obj == 'D_ECOSISTEMA' and tile.get_females(p.pid) < 2):
+                    score += 95.0
             elif obj in ('N_COL_4_FORESTE', 'N_COL_ALBERO', 'D_ECOSISTEMA') and tile.terrain == 'foresta':
-                if tile.get_females(p.pid) == 0 or ('ALBERO' in obj or obj == 'D_ECOSISTEMA') and not tile.has_tree:
-                    score += 85.0
+                if tile.get_females(p.pid) == 0 or (('ALBERO' in obj or obj == 'D_ECOSISTEMA') and not tile.has_tree):
+                    score += 95.0
 
             elif obj in ('D_RISERVA_TIPO', 'D_RISERVA_CLUST'):
-                # Premia riempire fino all'orlo le caselle gia' iniziate!
                 if tile.get_females(p.pid) > 0 and tile.total_females() < tile.max_capacity():
-                    score += 75.0 + (tile.total_females() * 15.0)
+                    score += 85.0 + (tile.total_females() * 15.0)
                 elif obj == 'D_RISERVA_CLUST' and is_adjacent_to_owned:
                     score += 65.0
 
             elif obj in ('D_EGEMONIA', 'N_POP_BRANCO', 'D_POPOLAZIONE'):
                 if tile.get_females(p.pid) == 0:
-                    score += 60.0
+                    score += 65.0
 
         # 3. Bonus di Personalita' (Archetipo)
         if p.archetype == 'ecobuilder' and tile.terrain == 'foresta' and not tile.has_tree:
-            score += 45.0
+            score += 40.0
         elif p.archetype == 'rusher' and tile.get_females(p.pid) == 0:
-            score += 35.0
+            score += 30.0
         elif p.archetype == 'aggressor' and any(k != p.pid for k in tile.females_by_player):
             score += 45.0
 
         return score
 
-    def _move_alpha_smart(self, p: Player, food: int, prefer_enemies: bool = False) -> int:
-        if food < 1:
-            return food
-        adj_coords = [c for c in get_neighbors(p.alpha_pos, self.valid_coords)
-                      if not self.has_enemy_alpha(c, p.pid)]
-        if not adj_coords:
-            return food
+    def _compute_all_tile_scores(self, p: Player) -> Dict[Tuple[int, int], float]:
+        """Calcola la mappa di utilita' UNA sola volta per turno (velocizza di 10x)."""
+        return {coord: self._score_tile_for_player(p, tile) for coord, tile in self.board.items()}
 
-        # Trova le caselle rivelate con utilita' piu' alta su tutta la mappa per orientare il cammino
-        revealed_tiles = [t for t in self.board.values() if t.revealed]
-        best_map_tiles = sorted(revealed_tiles, key=lambda t: self._score_tile_for_player(p, t), reverse=True)[:5]
+    def _move_alpha_smart(self, p: Player, food: int, tile_scores: Dict[Tuple[int, int], float],
+                          max_steps: int = 1, prefer_enemies: bool = False, prefer_unknown: bool = False) -> int:
+        for _ in range(max_steps):
+            if food < 1:
+                break
+            adj_coords = [c for c in NEIGHBORS_MAP[p.alpha_pos]
+                          if not self.has_enemy_alpha(c, p.pid)]
+            if not adj_coords:
+                break
 
-        best_choice = None
-        best_step_score = -1.0
+            unrevealed = [self.board[c] for c in adj_coords if not self.board[c].revealed]
+            if unrevealed and (prefer_unknown or random.random() < 0.30):
+                best_choice = random.choice(unrevealed)
+                food -= 1
+                p.alpha_pos = best_choice.coord
+                self.reveal_tile(p, best_choice)
+                continue
 
-        for c in adj_coords:
-            t = self.board[c]
-            step_score = 0.0
-            if not t.revealed:
-                # Valore base dell'esplorazione
-                step_score = 55.0 if p.archetype == 'rusher' else 45.0
+            best_coords = sorted([c for c in tile_scores if self.board[c].revealed],
+                                 key=lambda c: tile_scores.get(c, 0.0), reverse=True)[:3]
+
+            best_choice = None
+            best_step_score = -1.0
+
+            for c in adj_coords:
+                t = self.board[c]
+                step_score = 65.0 if not t.revealed else tile_scores.get(c, 30.0)
+                if prefer_enemies and t.revealed and any(k != p.pid for k in t.females_by_player):
+                    step_score += 60.0
+
+                if best_coords:
+                    min_dist = min(hex_distance(c, bc) for bc in best_coords)
+                    curr_dist = min(hex_distance(p.alpha_pos, bc) for bc in best_coords)
+                    if min_dist < curr_dist:
+                        step_score += 35.0
+
+                step_score += random.uniform(0, 12.0)
+
+                if step_score > best_step_score:
+                    best_step_score = step_score
+                    best_choice = t
+
+            if best_choice:
+                food -= 1
+                p.alpha_pos = best_choice.coord
+                self.reveal_tile(p, best_choice)
             else:
-                step_score = self._score_tile_for_player(p, t)
-                if prefer_enemies and any(k != p.pid for k in t.females_by_player):
-                    step_score += 40.0
+                break
+        return food
 
-            # Aggiunge attrazione gravitazionale verso le migliori caselle obiettivo della mappa
-            if best_map_tiles:
-                min_dist = min(hex_distance(c, bt.coord) for bt in best_map_tiles)
-                curr_dist = min(hex_distance(p.alpha_pos, bt.coord) for bt in best_map_tiles)
-                if min_dist < curr_dist:
-                    step_score += 30.0
+    def _spawn_and_expand(self, p: Player, food: int, tile_scores: Dict[Tuple[int, int], float], allow_walk: bool = False) -> int:
+        owned_tiles = self.get_player_tiles(p.pid)
+        valid_spawn = self._get_valid_spawn_tiles(p, owned_tiles)
 
-            if step_score > best_step_score:
-                best_step_score = step_score
-                best_choice = t
+        if valid_spawn:
+            valid_spawn.sort(key=lambda t: tile_scores.get(t.coord, 0.0) + random.uniform(0, 10.0), reverse=True)
+            for target in valid_spawn:
+                while (p.cubs > 0 and food >= 1 and target.total_females() < target.max_capacity()
+                       and self.get_player_total_females(p.pid) < MAX_FEMALES_PER_PLAYER):
+                    p.cubs -= 1
+                    target.add_female(p.pid, 1)
+                    food -= 1
+                while (food >= 2 and target.total_females() < target.max_capacity()
+                       and self.get_player_total_females(p.pid) < MAX_FEMALES_PER_PLAYER):
+                    target.add_female(p.pid, 1)
+                    food -= 2
 
-        if best_choice and best_step_score > 10.0:
-            food -= 1
-            p.alpha_pos = best_choice.coord
-            self.reveal_tile(p, best_choice)
+        if allow_walk and food >= 1:
+            for t in self.get_player_tiles(p.pid):
+                if t.get_females(p.pid) >= 2 and food >= 1:
+                    adj_rev = [self.board[c] for c in get_neighbors(t.coord, self.valid_coords)
+                               if self.board[c].revealed and self.board[c].total_females() < self.board[c].max_capacity()
+                               and self.board[c].get_females(p.pid) == 0]
+                    if adj_rev:
+                        adj_rev.sort(key=lambda x: tile_scores.get(x.coord, 0.0), reverse=True)
+                        dest = adj_rev[0]
+                        t.remove_female(p.pid, 1)
+                        dest.add_female(p.pid, 1)
+                        food -= 1
         return food
 
     def _execute_alpha_attack(self, p: Player, food: int, aggressive: bool = False) -> int:
@@ -355,6 +395,7 @@ class GorillaGameSim:
         cost_one = beta_cost + enemy_f + defense_card
         if food >= cost_one and self.get_player_total_females(p.pid) < MAX_FEMALES_PER_PLAYER:
             food -= cost_one
+            self.total_attacks = getattr(self, 'total_attacks', 0) + 1
             if betas > 0:
                 for adj in get_neighbors(alpha_tile.coord, self.valid_coords):
                     edge = make_edge(alpha_tile.coord, adj)
@@ -367,31 +408,13 @@ class GorillaGameSim:
             if aggressive and enemy_f_rem > 0 and food >= enemy_f_rem:
                 if self.get_player_total_females(p.pid) < MAX_FEMALES_PER_PLAYER:
                     food -= enemy_f_rem
+                    self.total_attacks += 1
                     alpha_tile.remove_female(target_pid, 1)
                     alpha_tile.add_female(p.pid, 1)
         return food
 
-    def _spawn_and_expand(self, p: Player, food: int, priority_mode: str) -> int:
-        owned_tiles = self.get_player_tiles(p.pid)
-        valid_spawn = self._get_valid_spawn_tiles(p, owned_tiles)
-
-        if valid_spawn:
-            # Ordina tutte le caselle candidate usando il mattoncino di utilita' unificato!
-            valid_spawn.sort(key=lambda t: self._score_tile_for_player(p, t), reverse=True)
-
-            for target in valid_spawn:
-                while (p.cubs > 0 and food >= 1 and target.total_females() < target.max_capacity()
-                       and self.get_player_total_females(p.pid) < MAX_FEMALES_PER_PLAYER):
-                    p.cubs -= 1
-                    target.add_female(p.pid, 1)
-                    food -= 1
-                while (food >= 2 and target.total_females() < target.max_capacity()
-                       and self.get_player_total_females(p.pid) < MAX_FEMALES_PER_PLAYER):
-                    target.add_female(p.pid, 1)
-                    food -= 2
-
-        # Spostamento femmine verso caselle adiacenti con punteggio di utilita' maggiore
-        if food >= 1:
+        # Spostamento femmine (1 cibo) attivato SOLO se allow_walk=True (es. per chiudere un obiettivo specifico)
+        if allow_walk and food >= 1:
             for t in self.get_player_tiles(p.pid):
                 if t.get_females(p.pid) >= 2 and food >= 1:
                     adj_rev = [self.board[c] for c in get_neighbors(t.coord, self.valid_coords)
@@ -421,135 +444,102 @@ class GorillaGameSim:
                         food -= 1
         return food
 
+    def _compute_local_tile_scores(self, p: Player) -> Dict[Tuple[int, int], float]:
+        """Valuta SOLO le caselle rilevanti (possedute + adiacenti + vicini Alpha) invece di tutte le 91."""
+        relevant = set(NEIGHBORS_MAP[p.alpha_pos])
+        relevant.add(p.alpha_pos)
+        for t in self.board.values():
+            if t.get_females(p.pid) > 0:
+                relevant.add(t.coord)
+                relevant.update(NEIGHBORS_MAP[t.coord])
+        relevant.update(p.group_targets)
+        relevant.add((0, 0))
+        return {coord: self._score_tile_for_player(p, self.board[coord]) for coord in relevant}
+
     def play_turn(self, p: Player):
         owned_tiles = self.get_player_tiles(p.pid)
         food = sum(t.food_production_for(p.pid) for t in owned_tiles)
         p.aid_cards += 1
 
-        # --- DECISIONI TOP-DOWN PER ARCHETIPO ---
-        if p.archetype == 'rusher':
-            # 1. Muove Alpha verso obiettivi/ignoto -> 2. Espande velocemente -> 3. Attacca solo se conveniente
-            food = self._move_alpha_smart(p, food, prefer_enemies=False)
-            food = self._spawn_and_expand(p, food, priority_mode='goal_and_spread')
-            food = self._execute_alpha_attack(p, food, aggressive=False)
-            if 'N_BLINDATO' in p.night_objectives and food >= 1:
+        tile_scores = self._compute_local_tile_scores(p) if p.archetype != 'random_bot' else {}
+        tot_f = self.get_player_total_females(p.pid)
+
+        # --- 6 STRATEGIE CON GESTIONE ECONOMICA REALISTICA ---
+        if p.archetype == 'breeder':
+            # 1 passo Alpha -> 100% del resto in nuove femmine
+            food = self._move_alpha_smart(p, food, tile_scores, max_steps=1)
+            food = self._spawn_and_expand(p, food, tile_scores, allow_walk=False)
+            if food == 1:
+                food = self._place_betas(p, food)
+
+        elif p.archetype == 'scout_explorer':
+            # Prima garantisce crescita base se ha poche femmine, poi fa correre l'Alpha fino a 3 passi!
+            if tot_f < 6 and food >= 2:
+                food = self._spawn_and_expand(p, food - 1, tile_scores, allow_walk=False) + 1
+            food = self._move_alpha_smart(p, food, tile_scores, max_steps=3, prefer_unknown=True)
+            food = self._spawn_and_expand(p, food, tile_scores, allow_walk=False)
+            if food == 1:
                 food = self._place_betas(p, food)
 
         elif p.archetype == 'ecobuilder':
-            # 1. Cerca foreste -> 2. Costruisce Albero appena ha 4 femmine -> 3. Popola e blinda i confini
-            food = self._move_alpha_smart(p, food, prefer_enemies=False)
+            # 1 passo Alpha -> Costruisce Alberi -> Concentra femmine sulle foreste
+            food = self._move_alpha_smart(p, food, tile_scores, max_steps=1)
             for t in self.get_player_tiles(p.pid):
                 if t.terrain == 'foresta' and t.total_females() == 4 and not t.has_tree and food >= 1:
                     food -= 1
                     t.has_tree = True
                     break
-            food = self._spawn_and_expand(p, food, priority_mode='forest_first')
+            food = self._spawn_and_expand(p, food, tile_scores, allow_walk=False)
             if food == 1:
                 food = self._place_betas(p, food)
 
         elif p.archetype == 'aggressor':
-            # 1. Punta i nemici con l'Alpha -> 2. Assalta a fondo -> 3. Rinforza i territori conquistati
-            food = self._move_alpha_smart(p, food, prefer_enemies=True)
-            food = self._execute_alpha_attack(p, food, aggressive=True)
-            food = self._spawn_and_expand(p, food, priority_mode='goal_and_spread')
+            # Prima costruisce una base economica (almeno 5 femmine), poi caccia e assalta a fondo!
+            if tot_f < 5 and food >= 2:
+                food = self._move_alpha_smart(p, food, tile_scores, max_steps=1, prefer_enemies=True)
+                food = self._spawn_and_expand(p, food, tile_scores, allow_walk=False)
+            else:
+                food = self._move_alpha_smart(p, food, tile_scores, max_steps=2, prefer_enemies=True)
+                food = self._execute_alpha_attack(p, food, aggressive=True)
+                food = self._spawn_and_expand(p, food, tile_scores, allow_walk=False)
             if food == 1:
+                food = self._place_betas(p, food)
+
+        elif p.archetype == 'goal_rusher':
+            # Cresce rapidamente e sposta femmine SOLO quando ha surplus per chiudere un obiettivo
+            food = self._move_alpha_smart(p, food, tile_scores, max_steps=1)
+            can_walk = (tot_f >= 5 and food >= 3)
+            food = self._spawn_and_expand(p, food, tile_scores, allow_walk=can_walk)
+            food = self._execute_alpha_attack(p, food, aggressive=False)
+            if 'N_DIF_BLINDATO' in p.night_objectives and food >= 1:
+                food = self._place_betas(p, food)
+
+        elif p.archetype == 'random_bot':
+            adj = [c for c in NEIGHBORS_MAP[p.alpha_pos] if not self.has_enemy_alpha(c, p.pid)]
+            if food >= 1 and adj and random.random() < 0.7:
+                dest = self.board[random.choice(adj)]
+                food -= 1
+                p.alpha_pos = dest.coord
+                self.reveal_tile(p, dest)
+            if random.random() < 0.5:
+                food = self._execute_alpha_attack(p, food, aggressive=False)
+            valid_sp = self._get_valid_spawn_tiles(p, self.get_player_tiles(p.pid))
+            random.shuffle(valid_sp)
+            for t in valid_sp:
+                if p.cubs > 0 and food >= 1 and t.total_females() < t.max_capacity() and self.get_player_total_females(p.pid) < MAX_FEMALES_PER_PLAYER:
+                    p.cubs -= 1
+                    t.add_female(p.pid, 1)
+                    food -= 1
+                elif food >= 2 and t.total_females() < t.max_capacity() and self.get_player_total_females(p.pid) < MAX_FEMALES_PER_PLAYER:
+                    t.add_female(p.pid, 1)
+                    food -= 2
+            if food >= 1 and random.random() < 0.5:
                 food = self._place_betas(p, food)
 
         p.leftover_food = food
         self.evaluate_player_objectives(p)
 
-        # 2. Attacco dall'INTERNO della casella in cui si trova l'Alpha
-        alpha_tile = self.board[p.alpha_pos]
-        enemies_here = [pid for pid, cnt in alpha_tile.females_by_player.items() if pid != p.pid and cnt > 0]
-        if enemies_here and food >= 1:
-            target_pid = random.choice(enemies_here)
-            defender = self.players[target_pid]
-            betas = self.get_tile_betas_for(alpha_tile.coord, target_pid)
-            beta_cost = betas * (betas + 1) // 2
-            defense_card = min(1, defender.leftover_food)
-            enemy_f = alpha_tile.get_females(target_pid)
-
-            cost_one_female = beta_cost + enemy_f + defense_card
-            if food >= cost_one_female and self.get_player_total_females(p.pid) < MAX_FEMALES_PER_PLAYER:
-                food -= cost_one_female
-                if betas > 0:
-                    for adj in get_neighbors(alpha_tile.coord, self.valid_coords):
-                        edge = make_edge(alpha_tile.coord, adj)
-                        if edge in self.edge_betas and self.edge_betas[edge][0] == target_pid:
-                            del self.edge_betas[edge]
-                alpha_tile.remove_female(target_pid, 1)
-                alpha_tile.add_female(p.pid, 1)
-
-                enemy_f_rem = alpha_tile.get_females(target_pid)
-                if p.archetype == 'aggressor' and enemy_f_rem > 0 and food >= enemy_f_rem:
-                    if self.get_player_total_females(p.pid) < MAX_FEMALES_PER_PLAYER:
-                        food -= enemy_f_rem
-                        alpha_tile.remove_female(target_pid, 1)
-                        alpha_tile.add_female(p.pid, 1)
-
-        # 3. Costruzione Albero (EcoBuilder su Foresta con 4 femmine totali)
-        owned_tiles = self.get_player_tiles(p.pid)
-        if p.archetype == 'ecobuilder':
-            for t in owned_tiles:
-                if t.terrain == 'foresta' and t.total_females() == 4 and not t.has_tree and food >= 1:
-                    food -= 1
-                    t.has_tree = True
-                    break
-
-        # 4. Nascita / Crescita Femmine (rispettando il limite massimo di 20 femmine)
-        valid_spawn_tiles = self._get_valid_spawn_tiles(p, owned_tiles)
-        if valid_spawn_tiles:
-            if p.archetype == 'ecobuilder':
-                valid_spawn_tiles.sort(key=lambda x: (x.terrain != 'foresta', x.total_females()))
-            else:
-                valid_spawn_tiles.sort(key=lambda x: x.total_females())
-
-            for target in valid_spawn_tiles:
-                while (p.cubs > 0 and food >= 1 and target.total_females() < target.max_capacity()
-                       and self.get_player_total_females(p.pid) < MAX_FEMALES_PER_PLAYER):
-                    p.cubs -= 1
-                    target.add_female(p.pid, 1)
-                    food -= 1
-                while (food >= 2 and target.total_females() < target.max_capacity()
-                       and self.get_player_total_females(p.pid) < MAX_FEMALES_PER_PLAYER):
-                    target.add_female(p.pid, 1)
-                    food -= 2
-
-        # 5. Movimento Femmine per espansione (1 cibo -> sposta 1 femmina su casella adiacente rivelata)
-        if food >= 1:
-            owned_tiles = self.get_player_tiles(p.pid)
-            for t in owned_tiles:
-                if t.get_females(p.pid) >= 2 and food >= 1:
-                    adj_revealed = [self.board[c] for c in get_neighbors(t.coord, self.valid_coords)
-                                    if self.board[c].revealed and self.board[c].total_females() < self.board[c].max_capacity()
-                                    and self.board[c].get_females(p.pid) == 0]
-                    if adj_revealed:
-                        dest = random.choice(adj_revealed)
-                        t.remove_female(p.pid, 1)
-                        dest.add_female(p.pid, 1)
-                        food -= 1
-
-        # 6. Posizionamento Beta difensivi su componente connessa (1 cibo)
-        if food == 1 and owned_tiles:
-            connected = self.get_connected_revealed(owned_tiles[0].coord)
-            frontier_tiles = [self.board[c] for c in connected if self.board[c].get_females(p.pid) > 0]
-            if frontier_tiles:
-                def_tile = random.choice(frontier_tiles)
-                adj_coords = get_neighbors(def_tile.coord, self.valid_coords)
-                if adj_coords:
-                    edge = make_edge(def_tile.coord, random.choice(adj_coords))
-                    curr_owner, curr_cnt = self.edge_betas.get(edge, (p.pid, 0))
-                    if curr_owner == p.pid and curr_cnt < 2:
-                        self.edge_betas[edge] = (p.pid, curr_cnt + 1)
-                        food = 0
-
-        p.leftover_food = food
-
-        # 7. Verifica Obiettivi Notte, Giorno e Territori Gruppo
-        self.evaluate_player_objectives(p)
-
     def _get_owned_clusters(self, owned_tiles: List[Tile]) -> List[List[Tile]]:
-        """Trova tutte le componenti connesse (esagoni adiacenti) controllate dal giocatore."""
         owned_map = {t.coord: t for t in owned_tiles}
         visited = set()
         clusters = []
@@ -561,7 +551,7 @@ class GorillaGameSim:
                 while q:
                     curr = q.popleft()
                     comp.append(owned_map[curr])
-                    for n in get_neighbors(curr, self.valid_coords):
+                    for n in NEIGHBORS_MAP[curr]:
                         if n in owned_map and n not in visited:
                             visited.add(n)
                             q.append(n)
@@ -569,7 +559,6 @@ class GorillaGameSim:
         return clusters
 
     def _is_night_objective_met(self, p: Player, obj_name: str, owned_tiles: List[Tile]) -> bool:
-        # 1. Famiglia Cluster Adiacenti (2+1 esagoni collegati)
         if obj_name.startswith('N_CLUST_'):
             for comp in self._get_owned_clusters(owned_tiles):
                 f_cnt = sum(1 for t in comp if t.terrain == 'foresta')
@@ -585,37 +574,37 @@ class GorillaGameSim:
                     return True
             return False
 
-        # 2. Famiglia Collezioni di Tipo
-        elif obj_name == 'N_COL_4_PALUDI':
-            return sum(1 for t in owned_tiles if t.terrain == 'palude') >= 4
-        elif obj_name == 'N_COL_4_MONTAGNE':
-            return sum(1 for t in owned_tiles if t.terrain == 'montagna') >= 4
-        elif obj_name == 'N_COL_4_FORESTE':
-            return sum(1 for t in owned_tiles if t.terrain == 'foresta') >= 4
+        # Portati a 3 territori con i nomi esatti di objectives_data.py!
+        elif obj_name == 'N_COL_3_PALUDI':
+            return sum(1 for t in owned_tiles if t.terrain == 'palude') >= 3
+        elif obj_name == 'N_COL_3_MONTAGNE':
+            return sum(1 for t in owned_tiles if t.terrain == 'montagna') >= 3
+        elif obj_name == 'N_COL_3_FORESTE':
+            return sum(1 for t in owned_tiles if t.terrain == 'foresta') >= 3
         elif obj_name == 'N_COL_ALBERO':
             has_tree = any(t.terrain == 'foresta' and t.has_tree for t in owned_tiles)
             return has_tree and len(owned_tiles) >= 3
 
-        # 3. Famiglia Posizione, Difesa e Popolazione
         elif obj_name == 'N_POS_AVAMPOSTO':
             inner = sum(1 for t in owned_tiles if hex_distance(t.coord, (0, 0)) <= 3)
-            return inner >= 3 and p.tiles_revealed >= 6
+            return inner >= 2 and p.tiles_revealed >= 5
         elif obj_name == 'N_POS_FRONTIERA':
             coords = [t.coord for t in owned_tiles]
             return any(hex_distance(c1, c2) >= 5 for c1 in coords for c2 in coords)
         elif obj_name == 'N_DIF_BLINDATO':
             total_betas = sum(cnt for owner, cnt in self.edge_betas.values() if owner == p.pid)
-            return len(owned_tiles) >= 3 and total_betas >= 3
+            return len(owned_tiles) >= 2 and total_betas >= 2
         elif obj_name == 'N_POP_BRANCO':
-            return len(owned_tiles) >= 4 and self.get_player_total_females(p.pid) >= 8
+            return len(owned_tiles) >= 4 and self.get_player_total_females(p.pid) >= 9
 
         return False
 
     def _is_day_objective_met(self, p: Player, obj_name: str, owned_tiles: List[Tile]) -> bool:
         if obj_name == 'D_CUORE':
+            # Controlla il centro (0,0) oppure almeno 2 esagoni nell'area centrale (raggio <= 2)
             center_ok = self.board[(0, 0)].get_females(p.pid) > 0
-            ring1_cnt = sum(1 for n in get_neighbors((0, 0), self.valid_coords) if self.board[n].get_females(p.pid) > 0)
-            return (center_ok and ring1_cnt >= 1) or (ring1_cnt >= 3)
+            core_cnt = sum(1 for t in owned_tiles if hex_distance(t.coord, (0, 0)) <= 2)
+            return center_ok or (core_cnt >= 3)
 
         elif obj_name == 'D_RISERVA_TIPO':
             full_m = sum(1 for t in owned_tiles if t.terrain == 'montagna' and t.total_females() == t.max_capacity())
@@ -624,23 +613,25 @@ class GorillaGameSim:
             return full_m >= 1 and full_p >= 1 and full_f >= 1
 
         elif obj_name == 'D_RISERVA_CLUST':
+            # Alzato a 5 adiacenti con almeno 4 pieni per rallentarlo
             for comp in self._get_owned_clusters(owned_tiles):
                 full_in_comp = sum(1 for t in comp if t.total_females() == t.max_capacity())
-                if len(comp) >= 4 and full_in_comp >= 2:
+                if len(comp) >= 5 and full_in_comp >= 4:
                     return True
             return False
 
         elif obj_name == 'D_ECOSISTEMA':
+            # 1 Foresta con Albero + 1 Montagna + 1 Palude (ciascuna con >= 2 femmine)
             f_tree = sum(1 for t in owned_tiles if t.terrain == 'foresta' and t.has_tree)
-            m_cnt = sum(1 for t in owned_tiles if t.terrain == 'montagna')
-            p_cnt = sum(1 for t in owned_tiles if t.terrain == 'palude')
-            return f_tree >= 2 and m_cnt >= 2 and p_cnt >= 2
+            m_cnt = sum(1 for t in owned_tiles if t.terrain == 'montagna' and t.get_females(p.pid) >= 2)
+            p_cnt = sum(1 for t in owned_tiles if t.terrain == 'palude' and t.get_females(p.pid) >= 2)
+            return f_tree >= 1 and m_cnt >= 1 and p_cnt >= 1
 
         elif obj_name == 'D_EGEMONIA':
-            return len(owned_tiles) >= 13
+            return len(owned_tiles) >= 10
 
         elif obj_name == 'D_POPOLAZIONE':
-            return len(owned_tiles) >= 8 and self.get_player_total_females(p.pid) >= 16
+            return len(owned_tiles) >= 10 and self.get_player_total_females(p.pid) >= 19
 
         return False
 
@@ -720,8 +711,10 @@ class GorillaGameSim:
         trees = sum(1 for tile in self.board.values() if tile.has_tree)
         return self.calculate_final_winner(), max_turns, trees
 
-# --- 4. ESECUZIONE MONTE CARLO & ANALISI AVANZATA ---
+# --- 4. ESECUZIONE MONTE CARLO & DIAGNOSTICA COMPLETA ---
 if __name__ == "__main__":
+    from collections import Counter
+
     N_SIMS = 2000
     ARCHETYPES = ['rusher', 'ecobuilder', 'aggressor']
     ALL_OBJS = NIGHT_DECK + DAY_DECK
@@ -729,13 +722,24 @@ if __name__ == "__main__":
     wins = {a: 0 for a in ARCHETYPES}
     total_turns = 0
     total_trees = 0
+    winner_scores = []
+    runner_up_scores = []
 
     obj_drawn = {o: 0 for o in ALL_OBJS}
     obj_completed = {o: 0 for o in ALL_OBJS}
     obj_led_to_win = {o: 0 for o in ALL_OBJS}
 
-    # Matrice: arch -> obj -> [pescati, completati]
-    arch_obj_stats = {a: {o: [0, 0] for o in ALL_OBJS} for a in ARCHETYPES}
+    # Statistiche 2° Obiettivo Notte & Territorio Gruppo: [occorrenze, vittorie]
+    extra_stats = {
+        'NESSUN_EXTRA': list((0, 0)),
+        '2_OBIETTIVO_NOTTE_PESCATO': list((0, 0)),
+        '2_OBIETTIVO_NOTTE_COMPLETATO': list((0, 0)),
+        'TARGET_GRUPPO_ASSEGNATO': list((0, 0)),
+        'TARGET_GRUPPO_COMPLETATO': list((0, 0)),
+    }
+
+    # Contatore combinazioni vincenti
+    winning_combos = Counter()
 
     for _ in range(N_SIMS):
         deck_arch = ARCHETYPES * 2
@@ -746,51 +750,81 @@ if __name__ == "__main__":
         total_turns += turns
         total_trees += trees
 
-        # Identifica il giocatore vincitore esatto della partita
-        winner_player = max(sim.players, key=lambda x: (x.points, sim.get_player_total_females(x.pid)))
+        ranked = sorted(sim.players, key=lambda x: (x.points, sim.get_player_total_females(x.pid)), reverse=True)
+        winner_player = ranked[0]
+        winner_scores.append(ranked[0].points)
+        runner_up_scores.append(ranked[1].points)
 
         for pl in sim.players:
             is_winner = (pl.pid == winner_player.pid)
+
             for no in pl.night_objectives:
                 obj_drawn[no] += 1
-                arch_obj_stats[pl.archetype][no][0] += 1
                 if no in pl.completed_night:
                     obj_completed[no] += 1
-                    arch_obj_stats[pl.archetype][no][1] += 1
                     if is_winner:
                         obj_led_to_win[no] += 1
 
             if pl.day_objective:
                 do = pl.day_objective
                 obj_drawn[do] += 1
-                arch_obj_stats[pl.archetype][do][0] += 1
                 if pl.day_done:
                     obj_completed[do] += 1
-                    arch_obj_stats[pl.archetype][do][1] += 1
                     if is_winner:
                         obj_led_to_win[do] += 1
 
-    print(f"Simulazioni v1.3: {N_SIMS} (6 Giocatori) | Durata media: {total_turns / N_SIMS:.1f} turni | Alberi medi: {total_trees / N_SIMS:.2f}")
+            # Analisi eventi extra (2° Notte vs Target Gruppo)
+            has_2nd_night = len(pl.night_objectives) >= 2
+            done_2nd_night = has_2nd_night and (pl.night_objectives[1] in pl.completed_night)
+            has_group = len(pl.group_targets) > 0
+            done_group = len(pl.completed_groups) > 0
+
+            if not has_2nd_night and not has_group:
+                extra_stats['NESSUN_EXTRA'][0] += 1
+                if is_winner:
+                    extra_stats['NESSUN_EXTRA'][1] += 1
+            if has_2nd_night:
+                extra_stats['2_OBIETTIVO_NOTTE_PESCATO'][0] += 1
+                if is_winner:
+                    extra_stats['2_OBIETTIVO_NOTTE_PESCATO'][1] += 1
+            if done_2nd_night:
+                extra_stats['2_OBIETTIVO_NOTTE_COMPLETATO'][0] += 1
+                if is_winner:
+                    extra_stats['2_OBIETTIVO_NOTTE_COMPLETATO'][1] += 1
+            if has_group:
+                extra_stats['TARGET_GRUPPO_ASSEGNATO'][0] += 1
+                if is_winner:
+                    extra_stats['TARGET_GRUPPO_ASSEGNATO'][1] += 1
+            if done_group:
+                extra_stats['TARGET_GRUPPO_COMPLETATO'][0] += 1
+                if is_winner:
+                    extra_stats['TARGET_GRUPPO_COMPLETATO'][1] += 1
+
+            if is_winner:
+                n1 = pl.night_objectives[0] if pl.night_objectives[0] in pl.completed_night else "NONE"
+                extra_tag = "+2°NOTTE" if done_2nd_night else ("+GRUPPO" if done_group else "")
+                d1 = pl.day_objective if pl.day_done else "NO_DAY"
+                combo_label = f"{n1} {extra_tag} + {d1}".replace("  ", " ")
+                winning_combos[combo_label] += 1
+
+    print(f"Simulazioni v1.6: {N_SIMS} (6 Giocatori) | Durata media: {total_turns / N_SIMS:.1f} turni | Alberi medi: {total_trees / N_SIMS:.2f}")
+    print(f"Punteggio medio vincitore: {sum(winner_scores)/N_SIMS:.2f} pt (2° classificato: {sum(runner_up_scores)/N_SIMS:.2f} pt)")
     for k, v in wins.items():
         print(f"Archetipo {k:12s}: {v / N_SIMS * 100:.1f}% vittorie")
 
-    print("\n--- Bilanciamento & Impatto Vittoria delle Carte Obiettivo ---")
-    print(f"{'Obiettivo':14s} | {'Completato':12s} | {'Vittoria se Completato':22s}")
-    print("-" * 55)
+    print("\n--- Bilanciamento & Impatto Vittoria delle 18 Carte Obiettivo ---")
+    print(f"{'Obiettivo':18s} | {'Completato':12s} | {'Vittoria se Completato':22s}")
+    print("-" * 58)
     for obj in ALL_OBJS:
         comp_rate = (obj_completed[obj] / obj_drawn[obj] * 100) if obj_drawn[obj] > 0 else 0
         win_if_comp = (obj_led_to_win[obj] / obj_completed[obj] * 100) if obj_completed[obj] > 0 else 0
-        print(f"{obj:14s} | {comp_rate:10.1f}% | {win_if_comp:20.1f}%")
+        print(f"{obj:18s} | {comp_rate:10.1f}% | {win_if_comp:20.1f}%")
 
-    print("\n--- Matrice Strategia x Obiettivo (% completamento per archetipo) ---")
-    header = f"{'Obiettivo':14s} | " + " | ".join(f"{a:10s}" for a in ARCHETYPES)
-    print(header)
-    print("-" * len(header))
-    for obj in ALL_OBJS:
-        row = f"{obj:14s} | "
-        cells = []
-        for a in ARCHETYPES:
-            drawn, comp = arch_obj_stats[a][obj]
-            pct = (comp / drawn * 100) if drawn > 0 else 0
-            cells.append(f"{pct:9.1f}%")
-        print(row + " | ".join(cells))
+    print("\n--- Impatto 2° Obiettivo Notte vs Territorio Gruppo ---")
+    for label, (tot, w) in extra_stats.items():
+        wr = (w / tot * 100) if tot > 0 else 0
+        print(f"{label:30s}: {wr:5.1f}% vittorie ({w}/{tot} casi)")
+
+    print("\n--- Top 8 Combinazioni di Obiettivi piu' Vincenti ---")
+    for combo, cnt in winning_combos.most_common(8):
+        print(f"{combo:45s}: {cnt:4d} vittorie ({cnt / N_SIMS * 100:.1f}%)")
