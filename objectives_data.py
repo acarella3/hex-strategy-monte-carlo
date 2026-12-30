@@ -24,3 +24,34 @@ OBJECTIVES_INFO = {
 
 NIGHT_DECK = [k for k, v in OBJECTIVES_INFO.items() if v["phase"] == "NIGHT"]
 DAY_DECK = [k for k, v in OBJECTIVES_INFO.items() if v["phase"] == "DAY"]
+
+STRATEGIES_INFO = {
+    'goal_rusher': {
+        "it": "Ottimizza il percorso verso gli obiettivi Notte/Giorno e sposta femmine solo per chiuderli.",
+        "en": "Optimizes pathing toward Night/Day objectives, moving females only to complete goals."
+    },
+    'ecobuilder': {
+        "it": "Concentra femmine nelle Foreste per arrivare a 4 e piantare Alberi (+3 cibo/turno).",
+        "en": "Concentrates females in Forests to reach 4 and build Trees (+3 food/turn)."
+    },
+    'breeder': {
+        "it": "Spende il 100% del cibo per generare quante più femmine possibili ogni turno.",
+        "en": "Spends 100% of available food to spawn as many females as possible every turn."
+    },
+    'scout_explorer': {
+        "it": "Fa correre l'Alpha fino a 3 caselle nell'ignoto per scoprire Foreste e territori Gruppo.",
+        "en": "Rushes the Alpha up to 3 tiles into fog of war to uncover Forests and Group tiles."
+    },
+    'aggressor': {
+        "it": "Costruisce una base di 3 femmine e poi caccia gli avversari attaccando dall'interno.",
+        "en": "Builds a 3-female economic base, then hunts rivals with Alpha interior assaults."
+    },
+    'custom_bot': {
+        "it": "Strategia personalizzata configurata tramite gli slider nella barra laterale.",
+        "en": "Custom strategy configured via the sidebar weight sliders."
+    },
+    'random_bot': {
+        "it": "Esegue azioni legali casuali (controllo scientifico per misurare strategia vs caso).",
+        "en": "Executes random legal moves (scientific baseline to measure skill vs. chance)."
+    }
+}

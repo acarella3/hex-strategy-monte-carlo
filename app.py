@@ -6,12 +6,44 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
-from simulation import GorillaGameSim, NIGHT_DECK, DAY_DECK
-from objectives_data import OBJECTIVES_INFO
+from simulation import GorillaGameSim, NIGHT_DECK, DAY_DECK, StrategyWeights, PRESET_STRATEGIES
+from objectives_data import OBJECTIVES_INFO, STRATEGIES_INFO
 
-LANG = "it"  # Cambia in "en" se vuoi tutta la UI in inglese!
+LANG = "it"  # Cambia in "en" per tradurre tutta l'interfaccia in inglese!
 OBJ_DESC = {k: v[LANG] for k, v in OBJECTIVES_INFO.items()}
+STRATEGY_DESC = {k: v[LANG] for k, v in STRATEGIES_INFO.items()}
 
+# --- INIZIALIZZAZIONE PESI MODIFICABILI IN SESSION_STATE ---
+if "active_weights" not in st.session_state:
+    st.session_state.active_weights = {
+        k: StrategyWeights(**vars(v)) for k, v in PRESET_STRATEGIES.items()
+    }
+    st.session_state.active_weights["custom_bot"] = StrategyWeights(
+        w_explore=0.6, w_breed=0.7, w_trees=0.6, w_aggression=0.4, w_goals=0.8, w_defense=0.4
+    )
+
+with st.sidebar:
+    st.header("🎛️ Laboratorio Pesi AI")
+    use_custom = st.checkbox("Includi 'custom_bot' (al posto di random_bot)", value=True)
+    selected_strat = st.selectbox(
+        "Modifica i pesi di:",
+        options=list(("custom_bot", "goal_rusher", "ecobuilder", "breeder", "scout_explorer", "aggressor"))
+    )
+    w_obj = st.session_state.active_weights[selected_strat]
+
+    w_obj.w_explore = st.slider("🔭 Esplorazione (Passi Alpha)", 0.0, 1.0, float(w_obj.w_explore), 0.1)
+    w_obj.w_breed = st.slider("🦍 Crescita (Nuove Femmine)", 0.0, 1.0, float(w_obj.w_breed), 0.1)
+    w_obj.w_trees = st.slider("🌳 Alberi (+3 cibo/turno)", 0.0, 1.0, float(w_obj.w_trees), 0.1)
+    w_obj.w_aggression = st.slider("⚔️ Aggressione (Attacchi Alpha)", 0.0, 1.0, float(w_obj.w_aggression), 0.1)
+    w_obj.w_goals = st.slider("🎯 Focus Obiettivi (Notte/Giorno)", 0.0, 1.0, float(w_obj.w_goals), 0.1)
+    w_obj.w_defense = st.slider("🛡️ Difesa (Maschi Beta)", 0.0, 1.0, float(w_obj.w_defense), 0.1)
+
+    if st.button("🔄 Ripristina Pesi Originali"):
+        st.session_state.active_weights = {
+            k: StrategyWeights(**vars(v)) for k, v in PRESET_STRATEGIES.items()
+        }
+        st.session_state.active_weights["custom_bot"] = StrategyWeights(0.6, 0.7, 0.6, 0.4, 0.8, 0.4)
+        st.rerun()
 
 st.set_page_config(page_title="Hex Strategy Monte Carlo Lab", layout="wide")
 st.title("🦍 Hexagonal Multi-Agent Strategy Lab (91-Hex Board)")
@@ -71,13 +103,19 @@ def execute_single_player_step(sim: GorillaGameSim):
         sim.action_log.insert(0, "🏁 **FINE PARTITA! Assegnate maggioranze (+3F / +3T).**")
 
 def init_live_game():
-    arch = ['breeder', 'scout_explorer', 'ecobuilder', 'aggressor', 'goal_rusher', 'random_bot']
-
+    arch = ['breeder', 'scout_explorer', 'ecobuilder', 'aggressor', 'goal_rusher']
+    arch.append('custom_bot' if st.session_state.get("use_custom_flag", True) else 'random_bot')
     random.shuffle(arch)
+
     s = GorillaGameSim(num_players=6, archetypes=arch)
+    # Applica i pesi correnti configurati nella sidebar a ciascun giocatore
+    for p in s.players:
+        if p.archetype in st.session_state.active_weights:
+            p.weights = StrategyWeights(**vars(st.session_state.active_weights[p.archetype]))
+
     s.current_player_idx = 0
     s.game_over = False
-    s.action_log = ["🎲 Partita iniziata! Premi 'Turno Singolo' per seguire ogni giocatore."]
+    s.action_log = ["🎲 Partita iniziata con i pesi configurati nella sidebar!"]
     s.last_moved_coord = None
     return s
 
@@ -216,20 +254,37 @@ STRATEGY_DESC = {
     'breeder': "**Breeder:** Spende il 100% del cibo per generare quante più femmine possibili ogni turno (zero spostamenti superflui).",
     'scout_explorer': "**Scout Explorer:** Fa correre l'Alpha fino a 3 caselle a turno nell'ignoto per scoprire Foreste (cuccioli gratis) e territori Gruppo.",
     'aggressor': "**Aggressor:** Costruisce una base di 5 femmine e poi caccia gli avversari con l'Alpha, assaltando i territori nemici dall'interno.",
-    'random_bot': "**Random Bot (Baseline):** Esegue azioni legali casuali; serve come controllo scientifico per misurare il peso della strategia sul caso."
+    'random_bot': "**Random Bot (Baseline):** Esegue azioni legali casuali; serve come controllo scientifico per misurare il peso della strategia sul caso.",
+    'custom_bot': "Strategia personalizzata configurata dagli slider nella barra laterale."
 }
 
 with tab_stats:
-    with st.expander("📖 Guida alle 6 Strategie Simulate (Cosa fa ciascun bot)", expanded=True):
-        c_s1, c_s2 = st.columns(2)
-        items = list(STRATEGY_DESC.items())
-        for idx, (k, desc) in enumerate(items):
-            target_col = c_s1 if idx < 3 else c_s2
-            target_col.markdown(f"- {desc}")
+    with st.expander("📖 Guida & Pesi Numerici Attivi delle Strategie", expanded=True):
+        weight_rows = list()
+        for st_key, w_val in st.session_state.active_weights.items():
+            weight_rows.append({
+                "Strategia": st_key,
+                "Descrizione": STRATEGY_DESC.get(st_key, "Strategia personalizzata configurabile dalla sidebar."),
+                "Esplorazione": w_val.w_explore,
+                "Crescita": w_val.w_breed,
+                "Alberi": w_val.w_trees,
+                "Aggressione": w_val.w_aggression,
+                "Obiettivi": w_val.w_goals,
+                "Difesa": w_val.w_defense,
+            })
+        st.dataframe(
+         pd.DataFrame(weight_rows),
+         use_container_width=True,
+         hide_index=True,
+         column_config={
+             "Descrizione": st.column_config.TextColumn("Descrizione", width="large")
+         }
+        )
 
     n_runs = st.slider("Numero di partite simulate", min_value=200, max_value=3000, value=1000, step=200)
     if st.button("🚀 Lancia Simulazione Monte Carlo"):
-        ARCHETYPES = ['breeder', 'scout_explorer', 'ecobuilder', 'aggressor', 'goal_rusher', 'random_bot']
+        ARCHETYPES = ['breeder', 'scout_explorer', 'ecobuilder', 'aggressor', 'goal_rusher']
+        ARCHETYPES.append('custom_bot' if use_custom else 'random_bot')
         ALL_OBJS = NIGHT_DECK + DAY_DECK + ['TARGET_GRUPPO']
 
         wins = {a: 0 for a in ARCHETYPES}
@@ -251,6 +306,10 @@ with tab_stats:
             deck_a = ARCHETYPES.copy()
             random.shuffle(deck_a)
             s = GorillaGameSim(num_players=6, archetypes=deck_a)
+            for pl_init in s.players:
+                if pl_init.archetype in st.session_state.active_weights:
+                    pl_init.weights = st.session_state.active_weights[pl_init.archetype]
+
             w_arch, turns, trees = s.run(max_turns=80)
 
             wins[w_arch] += 1
@@ -324,7 +383,8 @@ with tab_stats:
         nr = res["n_runs"]
         STRATEGY_COLORS = {
             'goal_rusher': '#00e676', 'ecobuilder': '#ff9100', 'breeder': '#29b6f6',
-            'scout_explorer': '#ab47bc', 'aggressor': '#ff1744', 'random_bot': '#78909c'
+            'scout_explorer': '#ab47bc', 'aggressor': '#ff1744', 'random_bot': '#78909c',
+            'custom_bot': '#ffd600'
         }
 
         st.subheader(f"📌 Metriche Medie su {nr} Partite (Punteggio Minimo Vincitore: {res['min_winner_pts']} pt)")
@@ -429,6 +489,11 @@ with tab_stats:
         ]
         for st_name, w_cnt in res["wins"].items():
             summary_lines.append(f"{st_name},{w_cnt},{w_cnt / nr * 100:.1f}%")
+        summary_lines.append("")
+        summary_lines.append("=== PESI UTILIZZATI NELLA SIMULAZIONE ===")
+        summary_lines.append("Strategia,w_explore,w_breed,w_trees,w_aggression,w_goals,w_defense")
+        for st_k, w_v in st.session_state.active_weights.items():
+            summary_lines.append(f"{st_k},{w_v.w_explore},{w_v.w_breed},{w_v.w_trees},{w_v.w_aggression},{w_v.w_goals},{w_v.w_defense}")
         summary_lines.append("")
         summary_lines.append("=== DETTAGLIO OBIETTIVI ===")
 

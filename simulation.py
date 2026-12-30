@@ -80,6 +80,23 @@ class Tile:
         return 0
 
 @dataclass
+class StrategyWeights:
+    w_explore: float = 0.5     # 0.0 -> 1 passo Alpha, 1.0 -> fino a 3 passi nell'ignoto
+    w_breed: float = 0.5       # Spinta a generare nuove femmine
+    w_trees: float = 0.5       # Spinta a concentrare femmine in Foresta e piantare Alberi
+    w_aggression: float = 0.5  # Spinta a cacciare nemici con Alpha e attaccare
+    w_goals: float = 0.5       # Attrazione verso le caselle degli obiettivi attivi
+    w_defense: float = 0.5     # Spinta a piazzare maschi Beta sui bordi
+
+PRESET_STRATEGIES: Dict[str, StrategyWeights] = {
+    'goal_rusher':    StrategyWeights(w_explore=0.4, w_breed=0.5, w_trees=0.2, w_aggression=0.3, w_goals=1.0, w_defense=0.2),
+    'ecobuilder':     StrategyWeights(w_explore=0.3, w_breed=0.5, w_trees=1.0, w_aggression=0.1, w_goals=0.5, w_defense=0.4),
+    'breeder':        StrategyWeights(w_explore=0.3, w_breed=1.0, w_trees=0.3, w_aggression=0.2, w_goals=0.5, w_defense=0.2),
+    'scout_explorer': StrategyWeights(w_explore=1.0, w_breed=0.5, w_trees=0.3, w_aggression=0.2, w_goals=0.5, w_defense=0.2),
+    'aggressor':      StrategyWeights(w_explore=0.5, w_breed=0.4, w_trees=0.1, w_aggression=1.0, w_goals=0.5, w_defense=0.3),
+}
+
+@dataclass
 class Player:
     pid: int
     archetype: str
@@ -101,10 +118,13 @@ class Player:
     day_done: bool = False
     group_targets: Set[Tuple[int, int]] = field(default_factory=set)
     completed_groups: Set[Tuple[int, int]] = field(default_factory=set)
+    weights: StrategyWeights = field(default_factory=StrategyWeights)
+
 
 # --- 3. MOTORE DI SIMULAZIONE V1.0 ---
 class GorillaGameSim:
-    def __init__(self, num_players: int = 6, archetypes: List[str] = None):
+    def __init__(self, num_players: int = 6, archetypes: List[str] = None,
+                 custom_weights: Optional[StrategyWeights] = None):
         self.coords = generate_hex_grid(5)
         self.valid_coords = set(self.coords)
         self.board: Dict[Tuple[int, int], Tile] = {}
@@ -156,11 +176,17 @@ class GorillaGameSim:
             self.board[start].revealed = True
             self.board[start].add_female(i, 2)
             first_night = self.night_deck.pop()
+            arch = archetypes[i]
+            if arch == 'custom_bot' and custom_weights is not None:
+                w = custom_weights
+            else:
+                w = PRESET_STRATEGIES.get(arch, StrategyWeights())
             self.players.append(Player(
                 pid=i,
-                archetype=archetypes[i],
+                archetype=arch,
                 alpha_pos=start,
-                night_objectives=[first_night]
+                night_objectives=[first_night],
+                weights=w
             ))
 
     def get_player_total_females(self, pid: int) -> int:
@@ -290,16 +316,18 @@ class GorillaGameSim:
                 if tile.get_females(p.pid) == 0:
                     score += 65.0
 
-        # 3. Bonus di Personalita' (Archetipo)
-        if p.archetype == 'ecobuilder' and tile.terrain == 'foresta' and not tile.has_tree:
-            # Concentra le femmine su una foresta gia' avviata per arrivare subito a 4 e piantare l'Albero!
-            score += 45.0 + (tile.total_females() * 20.0)
-        elif p.archetype == 'rusher' and tile.get_females(p.pid) == 0:
-            score += 30.0
-        elif p.archetype == 'aggressor' and any(k != p.pid for k in tile.females_by_player):
-            # Preferisce bersagli con poche femmine (piu' economici da attaccare)
+        # --- Dentro _score_tile_for_player (moltiplica il punteggio obiettivi per w.w_goals) ---
+        # Sostituisci il vecchio blocco '# 3. Bonus di Personalita' con questo:
+        w = p.weights
+        score *= (0.4 + 0.8 * w.w_goals)  # Modula quanto il bot segue gli obiettivi vs le proprie inclinazioni
+
+        if tile.terrain == 'foresta' and not tile.has_tree:
+            score += w.w_trees * (45.0 + tile.total_females() * 20.0)
+        if tile.get_females(p.pid) == 0:
+            score += w.w_breed * 35.0
+        if any(k != p.pid for k in tile.females_by_player):
             enemy_cnt = sum(cnt for k, cnt in tile.females_by_player.items() if k != p.pid)
-            score += 75.0 - (enemy_cnt * 12.0)
+            score += w.w_aggression * max(10.0, 80.0 - enemy_cnt * 12.0)
 
         return score
 
@@ -486,59 +514,8 @@ class GorillaGameSim:
         food = sum(t.food_production_for(p.pid) for t in owned_tiles)
         p.aid_cards += 1
 
-        tile_scores = self._compute_local_tile_scores(p) if p.archetype != 'random_bot' else {}
-        tot_f = self.get_player_total_females(p.pid)
-        needs_tree = self._needs_tree_for_objective(p) if p.archetype != 'random_bot' else False
-
-        if p.archetype == 'breeder':
-            food = self._move_alpha_smart(p, food, tile_scores, max_steps=1)
-            if needs_tree:
-                food = self._try_build_tree(p, food)
-            food = self._spawn_and_expand(p, food, tile_scores, allow_walk=False)
-            if food == 1:
-                food = self._place_betas(p, food)
-
-        elif p.archetype == 'scout_explorer':
-            if tot_f < 6 and food >= 2:
-                food = self._spawn_and_expand(p, food - 1, tile_scores, allow_walk=False) + 1
-            food = self._move_alpha_smart(p, food, tile_scores, max_steps=3, prefer_unknown=True)
-            if needs_tree:
-                food = self._try_build_tree(p, food)
-            food = self._spawn_and_expand(p, food, tile_scores, allow_walk=False)
-            if food == 1:
-                food = self._place_betas(p, food)
-
-        elif p.archetype == 'ecobuilder':
-            food = self._move_alpha_smart(p, food, tile_scores, max_steps=1)
-            food = self._try_build_tree(p, food)
-            food = self._spawn_and_expand(p, food, tile_scores, allow_walk=False)
-            if food == 1:
-                food = self._place_betas(p, food)
-
-        elif p.archetype == 'aggressor':
-            if tot_f < 5 and food >= 2:
-                food = self._move_alpha_smart(p, food, tile_scores, max_steps=1, prefer_enemies=True)
-                food = self._spawn_and_expand(p, food, tile_scores, allow_walk=False)
-            else:
-                food = self._move_alpha_smart(p, food, tile_scores, max_steps=2, prefer_enemies=True)
-                if needs_tree:
-                    food = self._try_build_tree(p, food)
-                food = self._execute_alpha_attack(p, food, aggressive=True)
-                food = self._spawn_and_expand(p, food, tile_scores, allow_walk=False)
-            if food == 1:
-                food = self._place_betas(p, food)
-
-        elif p.archetype == 'goal_rusher':
-            food = self._move_alpha_smart(p, food, tile_scores, max_steps=1)
-            if needs_tree:
-                food = self._try_build_tree(p, food)
-            can_walk = (tot_f >= 5 and food >= 3)
-            food = self._spawn_and_expand(p, food, tile_scores, allow_walk=can_walk)
-            food = self._execute_alpha_attack(p, food, aggressive=False)
-            if 'N_DIF_BLINDATO' in p.night_objectives and food >= 1:
-                food = self._place_betas(p, food)
-
-        elif p.archetype == 'random_bot':
+        # Caso speciale: Baseline casuale
+        if p.archetype == 'random_bot':
             adj = [c for c in NEIGHBORS_MAP[p.alpha_pos] if not self.has_enemy_alpha(c, p.pid)]
             if food >= 1 and adj and random.random() < 0.7:
                 dest = self.board[random.choice(adj)]
@@ -558,6 +535,53 @@ class GorillaGameSim:
                     t.add_female(p.pid, 1)
                     food -= 2
             if food >= 1 and random.random() < 0.5:
+                food = self._place_betas(p, food)
+            p.leftover_food = food
+            self.evaluate_player_objectives(p)
+            return
+
+        # --- MOTORE UNIFICATO PARAMETRICO PER TUTTI GLI ALTRI BOT ---
+        w = p.weights
+        tile_scores = self._compute_local_tile_scores(p)
+        tot_f = self.get_player_total_females(p.pid)
+        needs_tree = self._needs_tree_for_objective(p)
+
+        # 1. Calcola passi Alpha in base a w_explore (1, 2 o 3 passi se c'e' base economica)
+        if tot_f < 4:
+            alpha_steps = 1
+        elif w.w_explore >= 0.85:
+            alpha_steps = 3
+        elif w.w_explore >= 0.45:
+            alpha_steps = 2
+        else:
+            alpha_steps = 1
+
+        food = self._move_alpha_smart(
+            p, food, tile_scores,
+            max_steps=alpha_steps,
+            prefer_enemies=(w.w_aggression >= 0.7),
+            prefer_unknown=(w.w_explore >= 0.8)
+        )
+
+        # 2. Costruzione Albero (se w_trees alto o richiesto da obiettivo)
+        if w.w_trees >= 0.6 or needs_tree:
+            food = self._try_build_tree(p, food)
+
+        # 3. Attacco dall'interno (se w_aggression medio-alto e base economica minima)
+        if w.w_aggression >= 0.6 and tot_f >= 3:
+            food = self._execute_alpha_attack(p, food, aggressive=(w.w_aggression >= 0.8))
+
+        # 4. Crescita / Nascita femmine (spostamento attivo solo se w_goals molto alto e surplus cibo)
+        can_walk = (w.w_goals >= 0.8 and tot_f >= 5 and food >= 3)
+        food = self._spawn_and_expand(p, food, tile_scores, allow_walk=can_walk)
+
+        # 5. Attacco opportunistico residuo
+        if w.w_aggression < 0.6 and food >= 2:
+            food = self._execute_alpha_attack(p, food, aggressive=False)
+
+        # 6. Difesa Beta (se w_defense alto o obiettivo difesa attivo)
+        if food >= 1 and (w.w_defense >= 0.6 or 'N_DIF_BLINDATO' in p.night_objectives):
+            if food == 1 or w.w_defense >= 0.8:
                 food = self._place_betas(p, food)
 
         p.leftover_food = food
