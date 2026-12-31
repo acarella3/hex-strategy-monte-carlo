@@ -293,6 +293,7 @@ with tab_stats:
         obj_led_to_win = {o: 0 for o in ALL_OBJS}
 
         win_breakdown = {a: {"1° Notte": 0, "Extra (2°Notte/Gruppo)": 0, "Giorno": 0, "Bonus Vel/Segr": 0, "Maggioranze": 0} for a in ARCHETYPES}
+        all_breakdown = {a: {"1° Notte": 0, "Extra (2°Notte/Gruppo)": 0, "Giorno": 0, "Bonus Vel/Segr": 0, "Maggioranze": 0} for a in ARCHETYPES}
         winner_extra_profile = {"Nessun Extra": 0, "Solo 2° Notte": 0, "Solo Gruppo": 0, "Entrambi (2° Notte + Gruppo)": 0}
 
         tot_turns = 0
@@ -364,6 +365,13 @@ with tab_stats:
                         obj_completed['TARGET_GRUPPO'] += 1
                         if is_w:
                             obj_led_to_win['TARGET_GRUPPO'] += 1
+                
+                all_breakdown[pl.archetype]["1° Notte"] += pl.pts_night
+                all_breakdown[pl.archetype]["Extra (2°Notte/Gruppo)"] += pl.pts_extra
+                all_breakdown[pl.archetype]["Giorno"] += pl.pts_day
+                all_breakdown[pl.archetype]["Bonus Vel/Segr"] += pl.pts_bonus
+                all_breakdown[pl.archetype]["Maggioranze"] += pl.pts_maj
+
 
             if (i + 1) % max(1, (n_runs // 20)) == 0 or (i + 1) == n_runs:
                 prog.progress((i + 1) / n_runs, text=f"Completate {i + 1}/{n_runs} partite...")
@@ -374,6 +382,7 @@ with tab_stats:
             "tot_trees": tot_trees, "tot_attacks": tot_attacks,
             "maj_comebacks": maj_comebacks, "min_winner_pts": min_winner_pts,
             "win_breakdown": win_breakdown, "winner_extra_profile": winner_extra_profile,
+            "all_breakdown": all_breakdown,
             "obj_drawn": obj_drawn, "obj_completed": obj_completed, "obj_led_to_win": obj_led_to_win,
         }
 
@@ -412,15 +421,25 @@ with tab_stats:
             st.plotly_chart(fig_w, use_container_width=True)
 
         with col2:
+            bd_mode = st.radio(
+                "Popolazione analizzata:",
+                options=["Tutti i Giocatori (Media Globale)", "Solo Vincitori"],
+                horizontal=True
+            )
             bd_rows = list()
-            for arch, w_cnt in res["wins"].items():
-                if w_cnt > 0:
-                    for cat, pts_sum in res["win_breakdown"][arch].items():
-                        bd_rows.append({"Strategia": arch, "Fonte Punti": cat, "Punti Medi": round(pts_sum / w_cnt, 2)})
+            use_all = (bd_mode == "Tutti i Giocatori (Media Globale)" and "all_breakdown" in res)
+            source_dict = res["all_breakdown"] if use_all else res["win_breakdown"]
+
+            for arch in res["wins"].keys():
+                denom = nr if use_all else res["wins"][arch]
+                if denom > 0:
+                    for cat, pts_sum in source_dict[arch].items():
+                        bd_rows.append({"Strategia": arch, "Fonte Punti": cat, "Punti Medi": round(pts_sum / denom, 2)})
+
             df_bd = pd.DataFrame(bd_rows)
             fig_bd = px.bar(
                 df_bd, x="Strategia", y="Punti Medi", color="Fonte Punti", barmode="stack",
-                title="2. DNA della Vittoria (Composizione Media Punti)"
+                title=f"2. Composizione Media Punti ({bd_mode})"
             )
             st.plotly_chart(fig_bd, use_container_width=True)
 

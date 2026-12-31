@@ -10,16 +10,16 @@ OBJECTIVES_INFO = {
     'N_COL_ALBERO': {"phase": "NIGHT", "it": "Sviluppo: costruisci almeno 1 Albero in Foresta", "en": "Growth: build at least 1 Tree in a Forest"},
     'N_POS_AVAMPOSTO': {"phase": "NIGHT", "it": "Avamposto: 2 territori entro raggio 3 + 5 rivelati", "en": "Outpost: 2 tiles within radius 3 + 5 revealed"},
     'N_POS_FRONTIERA': {"phase": "NIGHT", "it": "Frontiera: 2 tuoi territori a distanza >= 5", "en": "Frontier: 2 owned tiles at distance >= 5"},
-    'N_DIF_BLINDATO': {"phase": "NIGHT", "it": "Difesa: almeno 2 territori protetti da >= 2 Beta", "en": "Defense: at least 2 tiles guarded by >= 2 Betas"},
+    'N_DIF_BLINDATO': {"phase": "NIGHT", "it": "Difesa: almeno 3 territori protetti da >= 4 Beta", "en": "Defense: at least 3 tiles guarded by >= 4 Betas"},
     'N_POP_BRANCO': {"phase": "NIGHT", "it": "Branco: almeno 5 territori e >= 10 femmine", "en": "Pack: at least 5 tiles and >= 10 females"},
 
     # 6 OBIETTIVI GIORNO (8 pt)
-    'D_CUORE': {"phase": "DAY", "it": "Cuore: controlla (0,0) o 3 esagoni a raggio <= 2", "en": "Heart: control (0,0) or 3 tiles within radius <= 2"},
-    'D_RISERVA_TIPO': {"phase": "DAY", "it": "Riserva: riempi al massimo 3 territori qualsiasi", "en": "Reserve: fill 3 territories to max capacity"},
-    'D_RISERVA_CLUST': {"phase": "DAY", "it": "Grande Cluster: 5 adiacenti tutti pieni", "en": "Great Cluster: 5 adjacent tiles all full"},
-    'D_ECOSISTEMA': {"phase": "DAY", "it": "Ecosistema: 1 Albero + 1 Montagna + 1 Palude", "en": "Ecosystem: 1 Tree + 1 Mountain + 1 Swamp"},
-    'D_EGEMONIA': {"phase": "DAY", "it": "Egemonia: controlla almeno 10 territori totali", "en": "Hegemony: control at least 10 total tiles"},
-    'D_POPOLAZIONE': {"phase": "DAY", "it": "Popolazione: almeno 19 femmine su >= 10 territori", "en": "Population: at least 19 females across >= 10 tiles"},
+    'D_CUORE': {"phase": "DAY", "it": "Cuore: (0,0) + 1 adiacente, oppure 4 esagoni a raggio <= 2", "en": "Heart: (0,0) + 1 adjacent, or 4 tiles within radius <= 2"},
+    'D_RISERVA_TIPO': {"phase": "DAY", "it": "Riserva: riempi al massimo 4 territori qualsiasi", "en": "Reserve: fill 4 territories to max capacity"},
+    'D_RISERVA_CLUST': {"phase": "DAY", "it": "Grande Cluster: 4 adiacenti tutti pieni", "en": "Great Cluster: 4 adjacent tiles all full"},
+    'D_ECOSISTEMA': {"phase": "DAY", "it": "Ecosistema: 1 Albero + 2 Montagne + 2 Paludi", "en": "Ecosystem: 1 Tree + 2 Mountains + 2 Swamps"},
+    'D_EGEMONIA': {"phase": "DAY", "it": "Egemonia: controlla almeno 12 territori totali", "en": "Hegemony: control at least 12 total tiles"},
+    'D_POPOLAZIONE': {"phase": "DAY", "it": "Popolazione: almeno 17 femmine su >= 9 territori", "en": "Population: at least 17 females across >= 9 tiles"},
 }
 
 NIGHT_DECK = [k for k, v in OBJECTIVES_INFO.items() if v["phase"] == "NIGHT"]
